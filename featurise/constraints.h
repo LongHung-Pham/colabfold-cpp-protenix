@@ -4,6 +4,7 @@
 // _chai1_constraints); and the per-pair term as a table of a few rows and an index into it, which the CUDA and Metal
 // trunks add - see the JavaScript for the reasoning, which this follows line for line.
 #pragma once
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -20,7 +21,7 @@ namespace lf {
 // ---------------------------------------------------------------- web/entities.js parsePocket / parseContact
 struct ConstraintEnd { std::string chain; int residue; bool hasAtom; std::string atom; };
 struct PocketRow { std::string binder; std::vector<ConstraintEnd> contacts; double maxDistance; };
-struct ContactRow { ConstraintEnd token1, token2; double maxDistance; };
+struct ContactRow { ConstraintEnd token1, token2; double maxDistance; double minDistance = 0.0; };
 inline constexpr double DEFAULT_CONSTRAINT_DISTANCE = 6;
 
 inline std::string constraintTrim(const std::string& s) {
@@ -34,15 +35,33 @@ inline std::optional<ConstraintEnd> constraintEnd(const std::string& text) {
   if (!std::regex_match(text, m, end)) return std::nullopt;
   return ConstraintEnd{constraintUpper(m[1]), std::stoi(m[2]), m[3].matched, m[3].matched ? constraintUpper(m[3]) : ""};
 }
-// the `@ 6` ending a row: (the text before it, the distance), 6 when absent, nullopt when it is not a positive number
-inline std::optional<std::pair<std::string, double>> constraintDistance(const std::string& text) {
+// the `@ 6` (or `@ 3..8` for min..max) ending a row: (text before it, min, max)
+struct DistanceRange { std::string head; double minDistance, maxDistance; };
+inline std::optional<DistanceRange> constraintDistanceRange(const std::string& text) {
   size_t at = text.rfind('@');
-  if (at == std::string::npos) return std::make_pair(text, DEFAULT_CONSTRAINT_DISTANCE);
+  if (at == std::string::npos) return DistanceRange{text, 0.0, DEFAULT_CONSTRAINT_DISTANCE};
   std::string tail = constraintTrim(text.substr(at + 1));
-  char* stop = nullptr;
-  double v = tail.empty() ? 0 : std::strtod(tail.c_str(), &stop);
-  if (tail.empty() || *stop != '\0' || !std::isfinite(v) || !(v > 0)) return std::nullopt;
-  return std::make_pair(text.substr(0, at), v);
+  if (tail.empty()) return std::nullopt;
+  auto parseNum = [](const std::string& s, double& v) {
+    char* stop = nullptr;
+    v = std::strtod(s.c_str(), &stop);
+    return !s.empty() && *stop == '\0' && std::isfinite(v);
+  };
+  size_t dots = tail.find("..");
+  if (dots != std::string::npos) {
+    double lo = 0, hi = 0;
+    if (!parseNum(constraintTrim(tail.substr(0, dots)), lo) || !parseNum(constraintTrim(tail.substr(dots + 2)), hi)) return std::nullopt;
+    if (lo < 0 || !(hi > 0) || lo > hi) return std::nullopt;
+    return DistanceRange{text.substr(0, at), lo, hi};
+  }
+  double v = 0;
+  if (!parseNum(tail, v) || !(v > 0)) return std::nullopt;
+  return DistanceRange{text.substr(0, at), 0.0, v};
+}
+inline std::optional<std::pair<std::string, double>> constraintDistance(const std::string& text) {
+  auto r = constraintDistanceRange(text);
+  if (!r || r->minDistance != 0.0) return std::nullopt;
+  return std::make_pair(r->head, r->maxDistance);
 }
 inline std::optional<PocketRow> parsePocket(const std::string& value) {
   auto parts = constraintDistance(constraintTrim(value));
@@ -69,16 +88,16 @@ inline std::optional<PocketRow> parsePocket(const std::string& value) {
   return row;
 }
 inline std::optional<ContactRow> parseContact(const std::string& value) {
-  auto parts = constraintDistance(constraintTrim(value));
+  auto parts = constraintDistanceRange(constraintTrim(value));
   if (!parts) return std::nullopt;
   std::vector<std::string> sides;
   size_t s = 0, d;
-  while ((d = parts->first.find('-', s)) != std::string::npos) { sides.push_back(parts->first.substr(s, d - s)); s = d + 1; }
-  sides.push_back(parts->first.substr(s));
+  while ((d = parts->head.find('-', s)) != std::string::npos) { sides.push_back(parts->head.substr(s, d - s)); s = d + 1; }
+  sides.push_back(parts->head.substr(s));
   if (sides.size() != 2) return std::nullopt;
   auto a = constraintEnd(sides[0]), b = constraintEnd(sides[1]);
   if (!a || !b) return std::nullopt;
-  return ContactRow{*a, *b, parts->second};
+  return ContactRow{*a, *b, parts->maxDistance, parts->minDistance};
 }
 
 // ---------------------------------------------------------------- resolved (asym numbers), as expandEntities emits them
@@ -88,6 +107,7 @@ struct Constraint {
   int binder = -1; std::vector<ResolvedEnd> contacts;       // a pocket
   ResolvedEnd token1{}, token2{};                           // a contact
   double maxDistance = DEFAULT_CONSTRAINT_DISTANCE;
+  double minDistance = 0.0;
 };
 
 // ---------------------------------------------------------------- shared/af3/featurise/constraints.js
@@ -204,15 +224,72 @@ inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector
     }
   }
 }
-// applyConstraints' checks, for a family that reads them; a family that reads neither refuses the job
+// protenix_base_constraint_v0.5.0: pocket (asymmetric binder->pocket, n x n), token-level contact (symmetric, min/max),
+// and ligand-ligand atom contact (symmetric, min/max). Polymer atom-level contacts (both sides naming atoms with a
+// standard polymer residue) require token expansion (ConstraintFeatureGenerator.expand_tokens) and are refused here.
+inline std::vector<int> protenixTokens(const ConstraintTokens& t, const ResolvedEnd& end, const std::string& where) {
+  bool ligand = end.asym >= t.polymerChains, hasAtom = end.hasAtom && !end.atom.empty();
+  if (ligand && !hasAtom) throw std::runtime_error(where + " " + describeEnd(end) + ": a ligand token is named by its atom");
+  std::vector<int> hit;
+  for (int i = 0; i < t.tokens; ++i)
+    if (t.asym[i] == end.asym && t.residue[i] == end.residue && (!hasAtom || t.names[i].count(end.atom))) hit.push_back(i);
+  if (hit.empty()) throw std::runtime_error(where + " " + describeEnd(end) + " names no token of the input");
+  return hit;
+}
+inline void protenixConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
+                                       std::vector<float>& pocket, std::vector<float>& contactMin,
+                                       std::vector<float>& contactMax, std::vector<float>& contactAtomMin,
+                                       std::vector<float>& contactAtomMax) {
+  int n = t.tokens;
+  const size_t pairs = (size_t)n * n;
+  pocket.clear(); contactMin.clear(); contactMax.clear(); contactAtomMin.clear(); contactAtomMax.clear();
+  for (size_t k = 0; k < cs.size(); ++k) {
+    std::string where = "constraints[" + std::to_string(k) + "]";
+    if (cs[k].kind == Constraint::Pocket) {
+      auto binder = binderTokens(t, cs[k].binder, where + " pocket");
+      for (auto& end : cs[k].contacts) {
+        if (end.asym == cs[k].binder)
+          throw std::runtime_error(where + " pocket: pocket residue cannot be on the same chain as binder");
+        int p = protenixTokens(t, end, where + " pocket")[0];
+        if (pocket.empty()) pocket.assign(pairs, 0.f);
+        for (int b : binder) pocket[(size_t)b * n + p] = (float)cs[k].maxDistance;   // asymmetric: binder -> pocket
+      }
+    } else {
+      if (cs[k].token1.asym == cs[k].token2.asym)
+        throw std::runtime_error(where + " contact: a contact pair cannot be on the same chain");
+      bool hasA1 = cs[k].token1.hasAtom && !cs[k].token1.atom.empty();
+      bool hasA2 = cs[k].token2.hasAtom && !cs[k].token2.atom.empty();
+      bool lig1 = cs[k].token1.asym >= t.polymerChains, lig2 = cs[k].token2.asym >= t.polymerChains;
+      if (hasA1 && hasA2 && (!lig1 || !lig2))
+        throw std::runtime_error(where + " contact: polymer atom-level contacts (both atom1 and atom2 specified on a "
+                                         "polymer residue) are not supported; omit the polymer atom name for a token-level contact");
+      int i = protenixTokens(t, cs[k].token1, where + " token1")[0];
+      int j = protenixTokens(t, cs[k].token2, where + " token2")[0];
+      if (hasA1 && hasA2) {
+        if (contactAtomMax.empty()) { contactAtomMin.assign(pairs, 0.f); contactAtomMax.assign(pairs, 0.f); }
+        contactAtomMin[(size_t)i * n + j] = contactAtomMin[(size_t)j * n + i] = (float)cs[k].minDistance;
+        contactAtomMax[(size_t)i * n + j] = contactAtomMax[(size_t)j * n + i] = (float)cs[k].maxDistance;
+      } else {
+        if (contactMax.empty()) { contactMin.assign(pairs, 0.f); contactMax.assign(pairs, 0.f); }
+        contactMin[(size_t)i * n + j] = contactMin[(size_t)j * n + i] = (float)cs[k].minDistance;
+        contactMax[(size_t)i * n + j] = contactMax[(size_t)j * n + i] = (float)cs[k].maxDistance;
+      }
+    }
+  }
+}
+// applyConstraints' checks, for a family that reads them; a family that reads none refuses the job
 inline void checkConstraints(const std::vector<Constraint>& cs, const std::string& family, const std::string& model) {
   if (cs.empty()) return;
-  if (family != "boltz2" && family != "chai1")
+  if (family != "boltz2" && family != "chai1" && family != "protenix")
     throw std::runtime_error(model + " was not trained with pocket or contact conditioning and cannot honour the job's"
-                             " constraints; boltz2 and chai1 take pocket and contact constraints");
+                             " constraints; boltz2, chai1 and protenix05_constraint take pocket and contact constraints");
   for (size_t k = 0; k < cs.size(); ++k) {
     if (!(cs[k].maxDistance > 0))
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: maxDistance must be a positive number of Angstrom");
+    if (cs[k].minDistance < 0 || cs[k].minDistance > cs[k].maxDistance)
+      throw std::runtime_error("constraints[" + std::to_string(k) + "]: minDistance must be in [0, maxDistance]");
+    if (cs[k].minDistance > 0 && family != "protenix")
+      throw std::runtime_error("constraints[" + std::to_string(k) + "]: minDistance is supported by protenix05_constraint only");
     if (cs[k].kind == Constraint::Pocket && cs[k].contacts.empty())
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: a pocket needs at least one contact residue");
   }
@@ -292,6 +369,46 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
       double sum = 0;
       for (int k = 0; k < 14; ++k) sum += f[k] * weights[(size_t)k * C + c];
       out.table[r * C + c] = (float)sum;
+    }
+  }
+  return out;
+}
+// protenix_base_constraint_v0.5.0: z_constraint[p] = subZero + pocket[p]*pocketW + cMin[p]*contactW[0] +
+// cMax[p]*contactW[1] + aMin[p]*contactAtomW[0] + aMax[p]*contactAtomW[1], deduped into a tiny lookup table.
+// Row 0 is always (0,0,0,0,0) -> subZero, so unconstrained pairs receive the exact substructure_z_embedder(0) bias.
+inline ContactTable protenixConstraintTable(size_t pairs, const std::vector<float>& pocket,
+                                            const std::vector<float>& cMin, const std::vector<float>& cMax,
+                                            const std::vector<float>& aMin, const std::vector<float>& aMax,
+                                            const float* pocketW, const float* contactW, const float* contactAtomW,
+                                            const float* subZero, int C) {
+  ContactTable out;
+  using Key = std::array<float, 5>;
+  const Key zero{0.f, 0.f, 0.f, 0.f, 0.f};
+  std::map<Key, int> keys{{zero, 0}};
+  std::vector<Key> rows{zero};
+  out.index.resize(pairs);
+  const bool hasP = !pocket.empty(), hasC = !cMax.empty(), hasA = !aMax.empty();
+  for (size_t p = 0; p < pairs; ++p) {
+    Key key{hasP ? pocket[p] : 0.f, hasC ? cMin[p] : 0.f, hasC ? cMax[p] : 0.f,
+            hasA ? aMin[p] : 0.f, hasA ? aMax[p] : 0.f};
+    auto it = keys.find(key);
+    int at;
+    if (it == keys.end()) { at = (int)rows.size(); keys[key] = at; rows.push_back(key); } else at = it->second;
+    out.index[p] = (float)at;
+  }
+  out.entries = (int)rows.size();
+  out.table.assign((size_t)rows.size() * C, 0.f);
+  for (size_t r = 0; r < rows.size(); ++r) {
+    const Key& k = rows[r];
+    float* o = out.table.data() + r * C;
+    for (int c = 0; c < C; ++c) {
+      double sum = subZero ? (double)subZero[c] : 0.0;
+      if (k[0] != 0.f && pocketW) sum += (double)k[0] * pocketW[c];
+      if (k[1] != 0.f && contactW) sum += (double)k[1] * contactW[c];
+      if (k[2] != 0.f && contactW) sum += (double)k[2] * contactW[C + c];
+      if (k[3] != 0.f && contactAtomW) sum += (double)k[3] * contactAtomW[c];
+      if (k[4] != 0.f && contactAtomW) sum += (double)k[4] * contactAtomW[C + c];
+      o[c] = (float)sum;
     }
   }
   return out;

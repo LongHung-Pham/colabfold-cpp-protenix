@@ -121,6 +121,15 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
     e.t(p + "tokenDistanceRestraint", b.tokenDistanceRestraint);
     e.t(p + "tokenPairPocketRestraint", b.tokenPairPocketRestraint);
   }
+  if (!b.protenixPocket.empty()) e.t(p + "protenixPocket", b.protenixPocket);
+  if (!b.protenixContactMax.empty()) {
+    e.t(p + "protenixContactMin", b.protenixContactMin);
+    e.t(p + "protenixContactMax", b.protenixContactMax);
+  }
+  if (!b.protenixContactAtomMax.empty()) {
+    e.t(p + "protenixContactAtomMin", b.protenixContactAtomMin);
+    e.t(p + "protenixContactAtomMax", b.protenixContactAtomMax);
+  }
   if (b.ligandSpans.empty()) e.empty(p + "ligandSpans");
   for (size_t k = 0; k < b.ligandSpans.size(); ++k) {
     const auto& s = b.ligandSpans[k];

@@ -35,6 +35,10 @@ inline const std::vector<FamilyVariant>& familyVariants() {
       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}, {"ccdUnknownResidue", "false"}}},
       {"helico", "protenix2", {{"msaFree", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
                               {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"}}},
+      // Protenix v0.5.0 constraint checkpoint (protenix_base_constraint_v0.5.0, Apache-2.0): Protenix v0.5.0 at
+      // c_z=128, c_m=64, templateless (noTemplate), with ConstraintEmbedder (pocket + token-level contact +
+      // precomputed substructure_z_embedder(0) bias) added into z_init. Keeps stock's 40% per-seed MC-dropout.
+      {"protenix05_constraint", "protenix2", {{"constraintFamily", "s:protenix"}, {"noTemplate", "true"}}},
   };
   return v;
 }

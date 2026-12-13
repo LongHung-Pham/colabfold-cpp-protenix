@@ -113,6 +113,8 @@ struct Batch {
   // a job's pocket and contact constraints (constraints.h), empty when it has none: boltz2's contact conditioning
   // (classes, as floats) and threshold, chai-1's two distance restraints (-1 where none); each tokens x tokens
   std::vector<float> contactConditioning, contactThreshold, tokenDistanceRestraint, tokenPairPocketRestraint;
+  // protenix_base_constraint_v0.5.0 constraints (constraints.h), each tokens x tokens, empty when absent
+  std::vector<float> protenixPocket, protenixContactMin, protenixContactMax, protenixContactAtomMin, protenixContactAtomMax;
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;

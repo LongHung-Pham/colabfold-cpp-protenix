@@ -185,6 +185,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.unknownMasked = flag(r, "unknownMasked");
   f.msaFree = flag(r, "msaFree");
   f.ccdIdealConformers = flag(r, "ccdIdealConformers");
+  f.noTemplate = flag(r, "noTemplate");
   return f;
 }
 

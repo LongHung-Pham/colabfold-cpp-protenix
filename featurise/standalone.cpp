@@ -43,6 +43,9 @@ MODELS (--model=)
                  as a service for others needs prior notice to Aureka (ai@aureka.com)
   helico         Helico (Open-Athena, Apache-2.0): Protenix v1 conditioned on a residue contact map instead of an
                  alignment (--contacts=); takes no alignment and no template
+  protenix05_constraint
+                 Protenix v0.5.0 constraint checkpoint (ByteDance, Apache-2.0, local conversion via
+                 tools/convert_protenix_constraint.py): reads pocket and token-level contact constraints; no templates
 
 INPUT
   --job=<job.json>         an AlphaFold 3 job file, either dialect: proteins, DNA, RNA, ligands (CCD or SMILES),

@@ -18,10 +18,10 @@ struct RunDefaults { int recycles, samples, steps; };
 inline bool nativeRunSettings(const std::string& dialect, RunDefaults& d) {
   struct Row { const char* name; RunDefaults d; };
   static const Row table[] = { {"alphafold3", {10, 5, 200}}, {"boltz2", {3, 1, 200}}, {"chai1", {3, 5, 200}},
-                               {"protenix2", {9, 5, 200}}, {"opendde", {9, 5, 200}},
+                               {"protenix2", {9, 5, 200}}, {"protenix05_constraint", {9, 5, 200}}, {"opendde", {9, 5, 200}},
                                {"opendde_v2", {9, 5, 200}}, {"helico", {9, 5, 200}} };
   for (const Row& r : table) if (dialect == r.name) { d = r.d; return true; }
   return false;
 }
-inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, opendde, opendde_v2, helico"; }
+inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, protenix05_constraint, opendde, opendde_v2, helico"; }
 }  // namespace lf

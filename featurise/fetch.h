@@ -73,6 +73,8 @@ inline const std::vector<BlobEntry>& blobTable() {
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
     {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzDn},       // (Boltz's DN rows, the DNA unknown)
     {"protenix2", "protenix/protenix2.int8.bin.zst", r2},
+    // Protenix v0.5.0 constraint checkpoint (converted locally via tools/convert_protenix_constraint.py)
+    {"protenix05_constraint", "protenix/protenix05_constraint.int8.bin.zst", ""},
     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)
     {"openbind0", "openfold3/openbind0.int8.bin.zst", r2},
@@ -206,6 +208,21 @@ inline std::string blob(const std::string& root, const std::string& name) {
   if (!entry) throw std::runtime_error("af3-any-model has no blob named " + name);
   const std::string& file = entry->file;
   std::string dest = root + "/af3am-" + name, path = dest + "/" + file.substr(file.rfind('/') + 1), source = dest + "/.source";
+  if (entry->commit.empty()) {
+    int foundBlobs = 0;
+    if (DIR* d = opendir(dest.c_str())) {
+      while (dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n.size() > 8 && !n.compare(n.size() - 8, 8, ".bin.zst")) ++foundBlobs;
+      }
+      closedir(d);
+    }
+    if (foundBlobs == 1) return dest;
+    if (foundBlobs > 1) throw std::runtime_error(dest + " holds more than one *.bin.zst; keep only one blob there");
+    throw std::runtime_error(name + " weights not found in " + dest +
+                             ": convert your local checkpoint with `python tools/convert_protenix_constraint.py "
+                             "--checkpoint ~/checkpoint/protenix_base_constraint_v0.5.0.pt --out-dir " + dest + "`");
+  }
   std::string url = AF3_ANY_MODEL + entry->commit + "/" + file;
   // 🔴 A BLOB REMEMBERS WHICH COMMIT IT CAME FROM (<dir>/.source), as a bundle does: a new revision keeps the file name,
   // so without it a re-pin would fold with the old bytes for ever. A blob with no .source predates it and is r2's.
@@ -418,11 +435,11 @@ inline std::string ccd(const std::string& root) {
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1", "helico"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix05_constraint", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1", "helico"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, protenix05_constraint, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)

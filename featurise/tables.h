@@ -61,7 +61,7 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool if2ProfileMsa;               // intellifold2: the profile over each chain's own sequences (msa-features.js)
   int templateModified;             // a template's modified residue: 0 parent, 1 unk_n, 2 drop_hit, 3 unk_restype
   bool templateAltlocFirst;         // boltz2, rf3: a template residue's first altloc
-  std::string constraintFamily;     // constraints.h: "boltz2", "chai1", or "" for a family trained on neither
+  std::string constraintFamily;     // constraints.h: "boltz2", "chai1", "protenix", or "" for a family trained on none
   bool protenixConformers;          // protenix2, mol1, opendde: standard residues on Protenix's CCD-cache conformers
   bool boltz2ConformerSets;         // boltz2: each residue's conformer drawn from Boltz-2's ten stored (the fold's seed)
   bool intellifold2Conformers;      // intellifold2: standard residues on its CCD cache's Computed conformer, uncentred
@@ -70,6 +70,7 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool unknownMasked;               // opendde_v2: an unknown polymer residue a masked position - no MSA or template identity
   bool msaFree;                     // helico: no MSA module, and the profile and deletion mean zero (no alignment signal)
   bool ccdIdealConformers;          // helico: standard residues on the CCD's ideal coordinates (the dictionary's own)
+  bool noTemplate;                  // protenix05_constraint: templateless v0.5.0 lineage (n_blocks == 0, template embedder skipped)
 };
 // shared/af3/featurise/boltz2-conformers.js: a residue's stored atoms in Boltz-2's raw frame
 struct RawAtom { const char* name; double x, y, z; };

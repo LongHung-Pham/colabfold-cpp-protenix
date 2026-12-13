@@ -175,6 +175,12 @@ inline void embedderWeights(Walk& w, const std::string& p) {
   w.wholeIfPresent(p + ".chaiChainEntity", EVO + "/chai1_chain_entity");
   // helico: its three-state contact table (3, C_z), added into z_init: 0 unknown, 1 no contact, 2 contact
   w.wholeIfPresent(p + ".helicoContact", "contact_conditioning/weights");
+  // protenix_base_constraint_v0.5.0: pocket (1, C_z), contact (2, C_z), contact_atom (2, C_z), and the
+  // precomputed substructure_z_embedder(0) constant bias (C_z,), all added into z_init
+  w.wholeIfPresent(p + ".protenixPocket", EVO + "/protenix_pocket/weights");
+  w.wholeIfPresent(p + ".protenixContact", EVO + "/protenix_contact/weights");
+  w.wholeIfPresent(p + ".protenixContactAtom", EVO + "/protenix_contact_atom/weights");
+  w.wholeIfPresent(p + ".protenixSubstructureZero", EVO + "/protenix_substructure_zero");
   w.wholeIfPresent(p + ".chaiBondTrunk", EVO + "/chai1_bond_trunk/weights");
   // ...and the trunk half of its restraint columns (af3-any-model's converter; the blob after 409646df): a job's pocket
   // and contact constraints read through it as a table (constraints.h chai1RestraintTable)
@@ -197,6 +203,11 @@ inline void embedderWeights(Walk& w, const std::string& p) {
 
 inline void templateWeights(Walk& w, const std::string& p, const Dialect& d) {
   bool hasFused = w.S.has(TEMPLATE + "/a_proj/weights");
+  if (d.is("noTemplate")) {
+    if (hasFused || w.S.has(TEMPLATE_SINGLE + "/query_embedding_norm/scale"))
+      throw std::runtime_error("this bundle carries a template embedder and its dialect says noTemplate");
+    return;
+  }
   bool fused = d.defined("fusedTemplateEmbedder") ? d.is("fusedTemplateEmbedder") : hasFused;
   if (d.defined("fusedTemplateEmbedder") && hasFused != fused)
     throw std::runtime_error(std::string("this bundle ") + (hasFused ? "carries" : "does not carry") + " template a_proj and its dialect says otherwise");

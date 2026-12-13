@@ -442,7 +442,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     } else if (e.type == "contact") {
       if (auto r = parseContact(e.value)) {
         Constraint c; c.kind = Constraint::Contact; c.token1 = resolved(r->token1); c.token2 = resolved(r->token2);
-        c.maxDistance = r->maxDistance;
+        c.maxDistance = r->maxDistance; c.minDistance = r->minDistance;
         x.constraints.push_back(c);
       }
     }
@@ -901,10 +901,16 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       const Json& body = raw.o[0].second;
       if (!body.isObject()) refuse(where + ": expected {\"pocket\": {...}} or {\"contact\": {...}}");
       std::vector<std::string> allowed = kind == "pocket" ? std::vector<std::string>{"binder", "contacts", "maxDistance", "force"}
-                                                          : std::vector<std::string>{"token1", "token2", "maxDistance", "force"};
+                                                          : std::vector<std::string>{"token1", "token2", "maxDistance", "minDistance", "force"};
       checkKeys(body, allowed, where);
       const Json* d = body.get("maxDistance");
       if (Json::absent(d) || !d->isNumber() || !(d->n > 0)) refuse(where + ": maxDistance must be a positive number of Angstrom");
+      double minD = 0.0;
+      if (const Json* md = body.get("minDistance"); !Json::absent(md)) {
+        if (!md->isNumber() || !std::isfinite(md->n) || md->n < 0 || md->n > d->n)
+          refuse(where + ": minDistance must be a number in [0, maxDistance]");
+        minD = md->n;
+      }
       if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b)
         refuse(where + ": force (steering the sampler toward the constraint) is not implemented here");
       Entity c;
@@ -923,7 +929,8 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
         const Json* t2 = body.get("token2");
         if (Json::absent(t1) || Json::absent(t2)) refuse(where + ": a contact needs token1 and token2");
         c.type = "contact";
-        c.value = endText(*t1, where + " token1") + " - " + endText(*t2, where + " token2") + " @ " + jsNumber(d->n);
+        std::string dist = minD > 0 ? (jsNumber(minD) + ".." + jsNumber(d->n)) : jsNumber(d->n);
+        c.value = endText(*t1, where + " token1") + " - " + endText(*t2, where + " token2") + " @ " + dist;
       }
       out.entities.push_back(c);
     }
