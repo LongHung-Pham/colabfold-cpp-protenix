@@ -784,7 +784,8 @@ inline Af3Export exportAf3(const Args& args) {
   if (D.msaFree && (alignment.present || jobAlignment || args.has("search") || !args.option("searched").empty()))
     throw std::runtime_error(familyName + " reads no alignment (it was trained without one): drop --search/--a3m, and give it --contacts=");
   if (D.noTemplate) {
-    bool any = !args.option("template").empty() || args.has("search-templates") || !args.option("template-search-chains").empty();
+    bool any = !args.option("template").empty() || args.has("search-templates") ||
+               !args.option("template-search-chains").empty() || !args.option("template-slots").empty();
     for (auto& list : jobTemplates) any = any || !list.empty();
     if (any)
       throw std::runtime_error(familyName + " has no template embedder (Protenix v0.5.0 lineage) and takes no templates");
@@ -1221,14 +1222,12 @@ inline Af3Export exportAf3(const Args& args) {
   // the template slots (templates.h, each part by the page's buildTemplate), rf3's stereocentres, then the embedder's
   // passes - in the exporter's order
   std::vector<std::string> chains = splitOn(sequence, ':');
-  // helico / noTemplate (protenix05_constraint): refuse any supplied template
-  if (dialectRow(familyName).name == "helico" || D.noTemplate) {
+  // helico: refuse any supplied template
+  if (dialectRow(familyName).name == "helico") {
     bool any = !args.option("template").empty() || args.has("search-templates") || !args.option("template-search-chains").empty();
     for (auto& list : jobTemplates) any = any || !list.empty();
     if (any)
-      throw std::runtime_error(D.noTemplate
-                                   ? familyName + " has no template embedder (Protenix v0.5.0 lineage) and takes no templates"
-                                   : "helico takes no template (its weights only ever saw empty slots); give it --contacts=");
+      throw std::runtime_error("helico takes no template (its weights only ever saw empty slots); give it --contacts=");
   }
   if (D.noTemplate) {
     E.m("template.passes", 0);

@@ -219,9 +219,12 @@ inline std::string blob(const std::string& root, const std::string& name) {
     }
     if (foundBlobs == 1) return dest;
     if (foundBlobs > 1) throw std::runtime_error(dest + " holds more than one *.bin.zst; keep only one blob there");
+    if (name == "protenix05_constraint")
+      throw std::runtime_error(name + " weights not found in " + dest +
+                               ": convert your local checkpoint with `python tools/convert_protenix_constraint.py "
+                               "--checkpoint ~/checkpoint/protenix_base_constraint_v0.5.0.pt --out-dir " + dest + "`");
     throw std::runtime_error(name + " weights not found in " + dest +
-                             ": convert your local checkpoint with `python tools/convert_protenix_constraint.py "
-                             "--checkpoint ~/checkpoint/protenix_base_constraint_v0.5.0.pt --out-dir " + dest + "`");
+                             ": place the converted *.bin.zst blob there (this model has no remote download)");
   }
   std::string url = AF3_ANY_MODEL + entry->commit + "/" + file;
   // 🔴 A BLOB REMEMBERS WHICH COMMIT IT CAME FROM (<dir>/.source), as a bundle does: a new revision keeps the file name,
