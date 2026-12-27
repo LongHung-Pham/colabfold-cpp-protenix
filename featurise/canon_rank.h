@@ -19,7 +19,7 @@ static const int DEFAULT_VALENCE[] = {-1, 1, 0, 1, 2, 3, 4, 3, 2, 1, 0, 1, 2, 3,
   -1, -1, -1, -1, -1, 3, 2, 3, 2, 1, 0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 3, 2, 1, 0, 1, 2, -1,
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-  -1, -1, -1, -1, -1, -1, -1};
+  -1, -1, -1, -1, -1, -1, -1, -1};
 static const int OUTER_ELECTRONS[] = {0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2,
   3, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
   2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5,
@@ -33,9 +33,9 @@ static const int COMMON_ISOTOPE[] = {0, 1, 4, 7, 9, 11, 12, 14, 16, 19, 20, 23, 
   232, 231, 238, 236, 238, 241, 243, 247, 249, 252, 257, 258, 259, 262, 267, 268, 271,
   270, 269, 278, 281, 281, 285, 284, 289, 288, 293, 292, 294};
 inline int tableAt(const int* table, int size, int z) { return z >= 0 && z < size ? table[z] : -1; }
-inline int defaultValence(int z) { return tableAt(DEFAULT_VALENCE, 119, z); }
-inline int outerElectrons(int z) { return tableAt(OUTER_ELECTRONS, 119, z); }
-inline int commonIsotope(int z) { return tableAt(COMMON_ISOTOPE, 119, z); }
+inline int defaultValence(int z) { return tableAt(DEFAULT_VALENCE, (int)(sizeof(DEFAULT_VALENCE) / sizeof(DEFAULT_VALENCE[0])), z); }
+inline int outerElectrons(int z) { return tableAt(OUTER_ELECTRONS, (int)(sizeof(OUTER_ELECTRONS) / sizeof(OUTER_ELECTRONS[0])), z); }
+inline int commonIsotope(int z) { return tableAt(COMMON_ISOTOPE, (int)(sizeof(COMMON_ISOTOPE) / sizeof(COMMON_ISOTOPE[0])), z); }
 
 enum { SINGLE = 1, DOUBLE = 2, TRIPLE = 3, AROMATIC = 12 };
 enum { STEREONONE = 0, STEREOANY = 1, STEREOZ = 2, STEREOE = 3 };
@@ -66,6 +66,7 @@ struct RBond {
   int type = 0;
   bool aromatic = false;
   int stereo = STEREONONE;
+  int stereoAtoms[2] = {-1, -1};   // a perceived E/Z bond's controlling neighbours (RDKit's getStereoAtoms)
 };
 struct RMolecule {
   std::vector<RAtom> atoms;
@@ -73,6 +74,7 @@ struct RMolecule {
   std::vector<std::vector<int>> atomBonds;
   std::vector<std::vector<int>> rings, bondRings;
   std::vector<int> bondRingCount, bondMinRing, rdOf;
+  std::vector<std::vector<int>> ringStereo;   // per atom, RDKit's _ringStereoAtoms (signed, one-based); empty when absent
   int other(int bond, int atom) const { return bonds[bond].a == atom ? bonds[bond].b : bonds[bond].a; }
   bool inRingOfSize(int atom, int size) const {
     for (auto& r : rings) if ((int)r.size() == size && std::find(r.begin(), r.end(), atom) != r.end()) return true;
@@ -315,7 +317,8 @@ inline RMolecule rdkitMolecule(const Graph& g) {
     r.a = closer ? b.to : b.from;
     r.b = closer ? b.from : b.to;
     r.order = b.order;
-    r.type = b.order == 1 ? SINGLE : b.order == 2 ? DOUBLE : b.order == 3 ? TRIPLE : 0;
+    r.type = b.order == 1 ? SINGLE : b.order == 2 ? DOUBLE : b.order == 3 ? TRIPLE : b.order == 1.5 ? AROMATIC : 0;
+    r.aromatic = b.order == 1.5;
     m.bonds.push_back(r);
   }
   m.atomBonds.assign(n, {});
@@ -327,6 +330,7 @@ inline RMolecule rdkitMolecule(const Graph& g) {
     r.explicitHs = a.bracket ? r.hs : 0;
     m.atoms.push_back(r);
   }
+  for (const auto& r : m.bonds) if (r.aromatic) { m.atoms[r.a].aromatic = true; m.atoms[r.b].aromatic = true; }
   m.rings = smallestRings(g);
   auto key = [](int x, int y) { return x < y ? std::make_pair(x, y) : std::make_pair(y, x); };
   std::map<std::pair<int, int>, int> byPair;
@@ -356,6 +360,7 @@ inline int twiceBondType(int type) {
 
 inline void iterateCIPRanks(const RMolecule& m, const std::vector<long long>& invars, std::vector<int>& ranks, bool seedWithInvars) {
   int numAtoms = (int)m.atoms.size();
+  if (numAtoms == 0) { ranks.clear(); return; }
   std::vector<std::vector<long long>> entries(numAtoms);
   for (int i = 0; i < numAtoms; ++i) entries[i] = {invars[i]};
   struct Sortable { int atom; int rank; };
@@ -449,7 +454,11 @@ inline std::vector<int> assignAtomCIPRanks(const RMolecule& m) {
   return ranks;
 }
 
-inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
+// (flagPossible, when given: each atom RDKit's legacy perception would mark _ChiralityPossible - a legal tetrahedral
+// centre whose neighbours' CIP ranks all differ; FindMolChiralCenters(includeUnassigned=True) - possibleStereoCentres)
+// (cipOut, when given: each atom's CIP code, 0 where none - conformerStereoCentres)
+inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<char>* flagPossible = nullptr,
+                                   std::vector<char>* cipOut = nullptr) {
   auto& atoms = m.atoms;
   auto& bonds = m.bonds;
   auto& atomBonds = m.atomBonds;
@@ -565,7 +574,16 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
     int unassigned = 0;
     for (int i = 0; i < na; ++i) {
       int tag = atoms[i].tag;
-      if (tag == CHI_UNSPECIFIED || cip[i]) continue;
+      if (tag == CHI_UNSPECIFIED) {
+        // (flagPossibleStereoCenters: an untagged atom is marked _ChiralityPossible on the ranks of this round)
+        if (flagPossible && !cip[i]) {
+          getRanks();
+          Potential q = potentialCentre(i, &ranks);
+          if (q.legal && !q.dupes) (*flagPossible)[i] = 1;
+        }
+        continue;
+      }
+      if (cip[i]) continue;
       getRanks();
       Potential p = potentialCentre(i, &ranks);
       if (p.legal) ++unassigned;
@@ -625,6 +643,8 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
         bond.stereo = STEREONONE;   // (not a change: every round meets this bond again)
       } else {
         bond.stereo = pick(begin).dir == pick(end).dir ? STEREOZ : STEREOE;
+        bond.stereoAtoms[0] = pick(begin).atom;
+        bond.stereoAtoms[1] = pick(end).atom;
         assigned = true;
       }
       --unassigned;
@@ -658,6 +678,10 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
     }
   }
 
+  if (flagPossible) {
+    getRanks();
+    for (int i = 0; i < na; ++i) { Potential p = potentialCentre(i, &ranks); if (p.legal && !p.dupes) (*flagPossible)[i] = 1; }
+  }
   std::map<int, bool> ringCandidate;
   auto candidateForRing = [&](int i) {
     auto it = ringCandidate.find(i);
@@ -681,6 +705,7 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
     return res;
   };
   std::vector<char> possible(na, 0), hasRingProp(na, 0), atomsSeen(na, 0), atomsUsed(na, 0), bondsSeen(bonds.size(), 0);
+  m.ringStereo.assign(na, {});
   for (int i = 0; i < na; ++i) {
     if (atomsSeen[i]) continue;
     if (atoms[i].tag == CHI_UNSPECIFIED || cip[i] || atoms[i].rings == 0 || !candidateForRing(i)) continue;
@@ -694,6 +719,7 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
       }
     }
     int partners = 0;
+    std::vector<int> list;
     while (!queue.empty()) {
       int r = queue.front();
       queue.pop_front();
@@ -701,6 +727,9 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
       if (atoms[r].tag != CHI_UNSPECIFIED && !cip[r] && candidateForRing(r)) {
         ++partners;
         hasRingProp[r] = 1; possible[r] = 1; possible[i] = 1;
+        int same = atoms[r].tag == atoms[i].tag ? 1 : -1;
+        list.push_back(same * (r + 1));
+        m.ringStereo[r].push_back(same * (i + 1));
       }
       for (int b : atomBonds[r]) {
         if (bondsSeen[b]) continue;
@@ -711,12 +740,70 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m) {
         }
       }
     }
-    if (partners > 0) hasRingProp[i] = 1;
-    else possible[i] = 0;
+    if (partners > 0) {
+      hasRingProp[i] = 1;
+      // findChiralAtomSpecialCases: the first atom lists every partner and each partner only it, so every pair is
+      // entered both ways, the sign whether their tags agree
+      m.ringStereo[i] = list;
+      for (size_t k = 0; k < list.size(); ++k) {
+        int ra = std::abs(list[k]) - 1;
+        std::vector<int> l = m.ringStereo[ra];
+        for (size_t o = k + 1; o < list.size(); ++o) {
+          int oa = std::abs(list[o]) - 1;
+          bool different = (list[k] < 0) != (list[o] < 0);
+          l.push_back(different ? -(oa + 1) : oa + 1);
+          m.ringStereo[oa].push_back(different ? -(ra + 1) : ra + 1);
+        }
+        m.ringStereo[ra] = l;
+      }
+    } else {
+      possible[i] = 0;
+    }
     atomsSeen[i] = 1;
   }
-  for (int i = 0; i < na; ++i)
+  for (int i = 0; i < na; ++i) {
     if (atoms[i].tag != CHI_UNSPECIFIED && !cip[i] && (!possible[i] || !hasRingProp[i])) atoms[i].tag = CHI_UNSPECIFIED;
+    if (flagPossible && possible[i] && hasRingProp[i]) (*flagPossible)[i] = 1;   // (a ring-stereo atom is possible too)
+  }
+  if (cipOut) { cipOut->assign(na, 0); for (int i = 0; i < na; ++i) (*cipOut)[i] = cip[i]; }
+}
+
+// possibleStereoCentres: each heavy atom of `g` (its hydrogens as counts) that RDKit's legacy stereo perception calls
+// a possible tetrahedral centre - legal, its neighbours' CIP ranks all distinct (rdkit-view.js possibleStereoCentres).
+// (a component with no hydrogens or no usable conformer: featurise.h componentStereoCentres)
+inline std::vector<char> possibleStereoCentres(const Graph& g) {
+  RMolecule m = rdkitMolecule(g);
+  std::vector<char> out(m.atoms.size(), 0);
+  legacyStereoPerception(g, m, &out);
+  return out;
+}
+
+// conformerStereoCentres: a CCD component's stereocentres as colabfold-jax's _cif_centres finds them (FindMolChiralCenters,
+// legacy, after AssignStereochemistryFrom3D): `handed[i]` - the chiral tag its conformer gives atom i (CHI_CW, CHI_CCW,
+// or CHI_UNSPECIFIED for none) relative to `orders[i]`, its neighbours in the component's bond order (heavy-atom
+// indices, -1 for a hydrogen). Every atom given a CIP code, and with `includeUnassigned` every atom marked
+// _ChiralityPossible (rdkit-view.js conformerStereoCentres)
+inline std::vector<char> conformerStereoCentres(const Graph& g, const std::vector<int>& handed,
+                                                const std::vector<std::vector<int>>& orders, bool includeUnassigned) {
+  RMolecule m = rdkitMolecule(g);
+  for (size_t i = 0; i < handed.size() && i < m.atoms.size(); ++i) {
+    if (handed[i] == CHI_UNSPECIFIED) continue;
+    std::vector<int> ref;
+    for (int b : m.atomBonds[i]) ref.push_back(m.other(b, (int)i));
+    for (int k = 0; k < m.atoms[i].hs; ++k) ref.push_back(-1);
+    if (ref.size() != orders[i].size()) continue;
+    int tag = handed[i];
+    if (countSwaps(ref, orders[i]) % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
+    m.atoms[i].tag = tag;
+  }
+  std::vector<char> flag(m.atoms.size(), 0), cip;
+  legacyStereoPerception(g, m, includeUnassigned ? &flag : nullptr, &cip);
+  std::vector<char> out(m.atoms.size(), 0);
+  // (every atom whose tag the perception keeps - a CIP-coded centre, and a ring cis/trans atom, which keeps its tag
+  // and gets no code - as stock atomworks' get_chiral_centers takes every stereogenic tag; colabfold-jax's
+  // FindMolChiralCenters reports the CIP-coded ones alone)
+  for (size_t i = 0; i < out.size(); ++i) out[i] = cip[i] || m.atoms[i].tag != CHI_UNSPECIFIED || (includeUnassigned && flag[i]);
+  return out;
 }
 
 // rdkitView: Chem.AddHs(Chem.MolFromSmiles(smiles)), as rdkit-view.js builds it
@@ -725,7 +812,9 @@ struct View { RMolecule m; int heavyCount = 0; };
 // in RDKit's order); `presetTags`, when given, are RDKit's chiral tags per heavy atom (CHI_*) in place of tags read off
 // `@`/`@@`, which the legacy stereo perception then keeps or removes. inchi_restore.h builds the InChI round trip's
 // molecule this way.
-inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags = nullptr) {
+// `addHs` false keeps the hydrogens as counts (the molecule MolToSmiles and the Uncharger rank); `perceive` false keeps
+// every tag as written, the molecule MolFromSmiles(sanitize=False) returns before any stereo perception.
+inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags = nullptr, bool addHs = true, bool perceive = true) {
   int n = (int)g.atoms.size();
   auto lists = adjacency(g);
   View v;
@@ -762,7 +851,9 @@ inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags 
     if (swaps % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
     m.atoms[index].tag = tag;
   }
-  legacyStereoPerception(g, m);
+  if (perceive) legacyStereoPerception(g, m);
+  v.heavyCount = n;
+  if (!addHs) return v;
   // AddHs
   for (int i = 0; i < n; ++i) {
     for (int k = 0; k < m.atoms[i].hs; ++k) {

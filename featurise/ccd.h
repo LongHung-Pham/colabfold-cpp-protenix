@@ -4,6 +4,7 @@
 // fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,8 +12,10 @@
 #include <fstream>
 #include <array>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <regex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -38,11 +41,16 @@ struct CompAtom {
 struct CompBond { int from, to, order; };
 // a bond the job declares (bondedAtomPairs), by chain (asym, from 0), residue (from 1) and atom name
 struct BondEnd { int asym; int residue; bool hasAtom; std::string atom; };
-struct DeclaredBond { BondEnd from, to; };
+struct DeclaredBond { BondEnd from, to; int linkOrder = 1; };   // (the job's bondedAtomOrders - rf3's link chemistry)
 // the whole CCD bond graph, hydrogens included (rf3's declaredBondCharge; ccd-component.js graph)
 struct CompGraph {
   std::vector<std::string> names, elements; std::vector<bool> leaving;
+  std::vector<int> charges;                        // each atom's formal charge, int(float(c)), else 0 (rf3's link chemistry)
   std::vector<std::array<std::string, 3>> bonds;   // atom_id_1, atom_id_2, value_order (upper-cased)
+  std::vector<bool> aromatic;                      // each bond's pdbx_aromatic_flag
+  bool fromCcd = false;                            // read from a CCD entry (parseCcdComponent), not built
+  bool hasConformer = false;                       // conformer: every atom's ideal coordinates, else its model ones,
+  std::vector<std::array<double, 3>> conformer;    // else none (featurise.h componentStereoCentres; ccd-component.js)
 };
 struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; };
 struct Component {
@@ -201,11 +209,14 @@ inline void rejectDeclaredCcdMetalBonds(const std::string& text) {
         if (metalBonds.columns[i] == name) return upper(row.at(i));
       return std::string();
     };
-    rejectDeclaredCcdMetalBond(flag("pdbx_metal_coordination_flag"), flag("pdbx_metal_pi_flag"));
+    rejectDeclaredCcdMetalBond(flag("pdbx_metal_coordination_flag"), flag("pdbx_metal_pi_flag"),
+                              cifValue(text, "_chem_comp.id"));
   }
 }
 
-inline Component parseCcdComponent(const std::string& text, bool annotated = false) {
+enum class CcdCoordinates { CentredRounded, RawIdeal };
+inline Component parseCcdComponent(const std::string& text, bool annotated = false,
+                                   CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
   if (annotated) rejectDeclaredCcdMetalBonds(text);
   Component c;
   c.code = cifValue(text, "_chem_comp.id");
@@ -252,6 +263,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     std::string column = ideal ? std::string("pdbx_model_Cartn_") + axes[axis] + "_ideal" : std::string("model_Cartn_") + axes[axis];
     double parsed = num(row, column);
     if (monatomic) return 0.0;
+    if (ideal && coordinates == CcdCoordinates::RawIdeal) return parsed;
     if (std::isfinite(parsed)) return jsRound((parsed - centre[axis]) * 1000) / 1000;
     throw std::runtime_error(c.code + " has no usable " + axes[axis] + " coordinate");
   };
@@ -283,7 +295,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     if (f == byName.end() || t == byName.end()) continue;
     int ia = bcol("pdbx_aromatic_flag"), io = bcol("value_order");
     bool aromatic = upper(ia < 0 ? "N" : row[ia]) == "Y";
-    std::string order = io < 0 ? "SING" : row[io];
+    std::string order = io < 0 ? "SING" : upper(row[io]);
     int o = order == "SING" ? 1 : order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;   // AROM and the rest: 1
     c.bonds.push_back({f->second, t->second, aromatic ? 4 : o});
   }
@@ -291,14 +303,50 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   if (!named.empty() && named != "?" && named != ".") c.parent = upper(named.substr(0, named.find(',')));
   const std::string type = cifValue(text, "_chem_comp.type");
   if (!type.empty() && type != "?" && type != ".") c.type = upper(type);
+  c.graph.fromCcd = true;
+  {   // (each atom's coordinates as Python's float() reads them: colabfold-jax _cif_centres, ccd-component.js conformerOf)
+    auto pythonFloat = [](std::string t, double& out) {
+      const size_t b = t.find_first_not_of(" \t"), e = t.find_last_not_of(" \t");
+      if (b == std::string::npos) return false;
+      t = t.substr(b, e - b + 1);
+      static const std::regex number(R"(^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$)");
+      if (!std::regex_match(t, number)) return false;
+      out = std::strtod(t.c_str(), nullptr);
+      return std::isfinite(out);
+    };
+    for (const char* pattern : {"pdbx_model_Cartn_%_ideal", "model_Cartn_%"}) {
+      std::vector<std::array<double, 3>> xyz;
+      bool ok = true;
+      for (auto& row : atomLoop.rows) {
+        std::array<double, 3> p{};
+        for (int a = 0; a < 3 && ok; ++a) {
+          std::string column(pattern);
+          column.replace(column.find('%'), 1, std::string(1, "xyz"[a]));
+          bool present; const std::string v = at(row, column, present);
+          ok = present && pythonFloat(v, p[a]);
+        }
+        if (!ok) break;
+        xyz.push_back(p);
+      }
+      if (ok) { c.graph.conformer = xyz; c.graph.hasConformer = true; break; }
+    }
+  }
   for (auto& row : atomLoop.rows) {
     c.graph.names.push_back(atOr(row, "atom_id", "")); c.graph.elements.push_back(atOr(row, "type_symbol", ""));
     c.graph.leaving.push_back(upper(atOr(row, "pdbx_leaving_atom_flag", "N")) == "Y");
+    // (atomworks' parse_ccd_cif, unknown_charge_policy "zero": Python's int(float(c)), and 0 where that fails)
+    const std::string q = atOr(row, "charge", "0");
+    char* end = nullptr;
+    const bool numeric = !q.empty() && q.find_first_not_of("+-0123456789.eE") == std::string::npos;
+    const double v = numeric ? std::strtod(q.c_str(), &end) : NAN;
+    c.graph.charges.push_back(end != nullptr && *end == '\0' && std::isfinite(v) ? (int)std::trunc(v) : 0);
   }
   for (auto& row : bondLoop.rows) {
     int i1 = bcol("atom_id_1"), i2 = bcol("atom_id_2"), io = bcol("value_order");
     c.graph.bonds.push_back({i1 < 0 ? std::string() : row[i1], i2 < 0 ? std::string() : row[i2],
                              upper(io < 0 ? std::string("SING") : row[io])});
+    const int ia = bcol("pdbx_aromatic_flag");
+    c.graph.aromatic.push_back(upper(ia < 0 ? std::string("N") : row[ia]) == "Y");
   }
   std::string letter = cifValue(text, "_chem_comp.one_letter_code");
   if (!letter.empty() && letter != "?" && letter != ".") c.oneLetter = upper(letter);
@@ -396,6 +444,17 @@ inline std::string readFile(const std::string& path) {
   s << f.rdbuf();
   return s.str();
 }
+// an alignment's text, its line ends '\n' (a file saved on Windows: its markers, ">101" among them, were not recognised)
+inline std::string readAlignment(const std::string& path) {
+  std::string s = readFile(path);
+  for (size_t at = s.find("\r\n"), to = at, from = at; at != std::string::npos;) {      // (in one pass: an alignment can be gigabytes)
+    from = at + 1; at = s.find("\r\n", from);
+    const size_t end = at == std::string::npos ? s.size() : at;
+    std::copy(s.begin() + from, s.begin() + end, s.begin() + to); to += end - from;
+    if (at == std::string::npos) s.resize(to);
+  }
+  return s;
+}
 inline std::string ccdQuote(const std::string& s) {     // a path for /bin/sh, whatever it holds
   std::string out = "'";
   for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }
@@ -408,13 +467,14 @@ inline void setCcdCacheDir(const std::string& dir) {
   if (dir.empty()) throw std::runtime_error("--ccd-dir= names no directory");
   ccdCacheDir() = dir;
 }
-inline std::string ccdText(const std::string& code) {
+inline std::string ccdText(const std::string& code, bool fetch = true) {
   std::string u = ccdCode(code);
   std::string dir = !ccdCacheDir().empty() ? ccdCacheDir()
                     : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/localfold/ccd";
   std::string path = dir + "/" + u + ".cif";
   struct stat st;
   if (stat(path.c_str(), &st) == 0 && st.st_size > 0) return readFile(path);
+  if (!fetch) return {}; // Optional metadata recovery must not fetch custom component names.
   std::string mk = "mkdir -p " + ccdQuote(dir);
   if (std::system(mk.c_str()) != 0) throw std::runtime_error("cannot create " + dir);
   std::string part = path + ".part" + std::to_string(::getpid());
@@ -443,26 +503,40 @@ struct CcdFile {
   std::map<std::string, std::pair<size_t, size_t>> at;   // code -> [start, end) of its block
 };
 inline const CcdFile& ccdFile(const std::string& path) {
+  static std::mutex mu;
   static std::map<std::string, CcdFile> open;
-  auto it = open.find(path);
+  std::lock_guard<std::mutex> lock(mu);
+  char resolved[PATH_MAX];
+  const std::string key = ::realpath(path.c_str(), resolved) ? std::string(resolved) : path;
+  auto it = open.find(key);
   if (it != open.end()) return it->second;
   CcdFile f;
-  if (path.size() > 3 && path.compare(path.size() - 3, 3, ".gz") == 0) {
-    FILE* p = popen(("gzip -dc " + ccdQuote(path)).c_str(), "r");
+  bool mapped = false;
+  // A FIFO without a writer must not block every reader behind the index lock.
+  int fd = ::open(key.c_str(), O_RDONLY | O_NONBLOCK);
+  struct stat st;
+  char magic[2] = {};
+  if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+      (st.st_size >= 2 && ::read(fd, magic, 2) != 2)) {
+    if (fd >= 0) ::close(fd);
+    throw std::runtime_error("cannot read the CCD " + path);
+  }
+  // A symlink can hide the gzip suffix. Keep rejecting malformed .gz files.
+  if (std::memcmp(magic, "\x1f\x8b", 2) == 0 || (key.size() > 3 && key.compare(key.size() - 3, 3, ".gz") == 0)) {
+    ::close(fd);
+    FILE* p = popen(("gzip -dc < " + ccdQuote(key)).c_str(), "r");
     if (!p) throw std::runtime_error("cannot read " + path);
     char buf[1 << 16]; size_t n;
     while ((n = fread(buf, 1, sizeof buf, p)) > 0) f.inflated.append(buf, n);
     if (pclose(p) != 0) throw std::runtime_error(path + " did not decompress");
     f.data = f.inflated.data(); f.size = f.inflated.size();
   } else {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0) throw std::runtime_error("cannot read the CCD " + path);
     f.size = (size_t)st.st_size;
     void* m = f.size ? mmap(nullptr, f.size, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
     ::close(fd);
     if (m == MAP_FAILED) throw std::runtime_error("cannot map the CCD " + path);
     f.data = (const char*)m;
+    mapped = f.size != 0;
   }
   std::string last; size_t lastAt = 0;
   for (size_t i = 0; i + 5 <= f.size;) {
@@ -478,8 +552,13 @@ inline const CcdFile& ccdFile(const std::string& path) {
     }
   }
   if (!last.empty()) f.at[last] = {lastAt, f.size};
-  if (f.at.empty()) throw std::runtime_error(path + " holds no data_ blocks: not a CCD (wwPDB's components.cif)");
-  return open.emplace(path, std::move(f)).first->second;
+  if (f.at.empty()) {
+    if (mapped && f.data) munmap((void*)f.data, f.size);
+    throw std::runtime_error(path + " holds no data_ blocks: not a CCD (wwPDB's components.cif)");
+  }
+  auto& entry = open.emplace(key, std::move(f)).first->second;
+  if (!entry.inflated.empty()) entry.data = entry.inflated.data();
+  return entry;
 }
 inline std::string ccdFileText(const std::string& path, const std::string& code) {
   std::string u = ccdCode(code);

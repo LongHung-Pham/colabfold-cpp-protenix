@@ -299,6 +299,19 @@ inline bool matchInsertedAtoms(const std::vector<std::string>& srcName,
  * contributes nothing to it.
  */
 /**
+ * True when token `tk` is unindexed (any atom37 slot carries `condIndex == 0`).
+ *
+ * `featurise.cpp` fills `conditionIndex[n, 37]` with `1` and writes `0` only on slots present
+ * in the token; a side-chain-only tip motif lacking `CA` therefore leaves slot 1 at `1`.
+ */
+inline bool tokenIsUnindexed(const int* condIndex, int tk) {
+  if (!condIndex || tk < 0) return false;
+  const int* row = condIndex + (size_t)tk * 37;
+  for (int s = 0; s < 37; ++s) if (row[s] == 0) return true;
+  return false;
+}
+
+/**
  * `buildPredictedInsertionMapping`: the model's own answer, from the insertion head.
  *
  * 🔴 THE HEAD IS ASKED ONLY ON THE LAST STEP, and that is the one whose logits mean anything:
@@ -315,7 +328,7 @@ inline Insertion predictedInsertionMapping(int n, const float* logits, const int
   if (!logits || !condIndex) return out;
   std::vector<int> unidx, idx;
   for (int tk = 0; tk < n; ++tk) {
-    const bool indexed = condIndex[(size_t)tk * 37 + 1] != 0;
+    const bool indexed = !tokenIsUnindexed(condIndex, tk);
     if (!indexed) unidx.push_back(tk);
     else if (emitted.empty() || emitted[tk]) idx.push_back(tk);
   }

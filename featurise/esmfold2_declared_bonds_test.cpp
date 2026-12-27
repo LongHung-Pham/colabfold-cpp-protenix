@@ -76,14 +76,52 @@ int main() {
     const float edge = std::string(c.name) == "explicit backbone" ? 0.f : 1.f;
     assert(bonds[c.a * n + c.b] == edge && bonds[c.b * n + c.a] == edge);
   }
+  // A metalc bond is no restraint (colabfold-jax's _restraint_bond_pairs is covale-only): the job without it.
   for (const std::string flag : {"", R"(,"_bondsAreTopology":false)", R"(,"_bondsAreTopology":true)"}) {
-    refused = false;
-    try { run(protein("CC"), R"([["A",1,"SG"],["A",2,"SG"]])",
-              flag + R"(,"bondedAtomTypes":["metalc"],"bondedAtomOrders":["sing"])"); }
-    catch (const std::runtime_error&) { refused = true; }
-    assert(refused);
+    const auto typed = run(protein("CC"), R"([["A",1,"SG"],["A",2,"SG"]])",
+                           flag + R"(,"bondedAtomTypes":["metalc"],"bondedAtomOrders":["sing"])");
+    const auto plain = run(protein("CC"), "", flag);
+    assert(values<float>(typed, "token_bonds") == values<float>(plain, "token_bonds"));
+    for (float value : values<float>(typed, "token_bonds")) assert(value == 0);
   }
   // Existing polymer-ligand and ligand-internal edges remain symmetric.
+  // Annotated RNA/DNA topology must match sequence-only features. Explicit
+  // JSON bonds, uncertain bond orders and non-backbone links remain restraints.
+  for (const std::string kind : {"rna", "dna"}) {
+    const std::string sequence = kind == "rna" ? "ACGU" : "ACGT";
+    const std::string nucleic = "{\"" + kind + "\":{\"id\":\"A\",\"sequence\":\"" + sequence + "\"}}";
+    const auto implicit = values<float>(run(nucleic, ""), "token_bonds");
+    assert(implicit == std::vector<float>(16, 0));
+    for (int position = 1; position < 4; ++position)
+      for (bool reverse : {false, true}) for (bool topology : {false, true})
+        for (const std::string order : {"sing", "doub", "?"}) {
+          const std::string from = "[\"A\"," + std::to_string(position) + ",\"O3'\"]";
+          const std::string to = "[\"A\"," + std::to_string(position + 1) + ",\"P\"]";
+          const std::string pair = "[" + (reverse ? to : from) + "," + (reverse ? from : to) + "]";
+          const std::string metadata = std::string(",\"_bondsAreTopology\":") + (topology ? "true" : "false") +
+              ",\"bondedAtomTypes\":[\"covale\"],\"bondedAtomOrders\":[\"" + order + "\"],\"residueNumbering\":{\"A\":[10,20,30,40]}";
+          auto expected = implicit;
+          if (!topology || order != "sing") expected[(position - 1) * 4 + position] = expected[position * 4 + position - 1] = 1;
+          assert(values<float>(run(nucleic, pair, metadata), "token_bonds") == expected);
+        }
+    for (const std::string pair : {R"([["A",1,"O3'"],["A",3,"P"]])", R"([["A",1,"P"],["A",2,"O3'"]])"}) {
+      const auto explicitBonds = values<float>(run(nucleic, pair), "token_bonds");
+      assert(explicitBonds != implicit);
+      assert(values<float>(run(nucleic, pair,
+          R"(,"_bondsAreTopology":true,"bondedAtomTypes":["covale"],"bondedAtomOrders":["sing"])") , "token_bonds") == explicitBonds);
+    }
+    for (int position : {1, 2}) {
+      const std::string modified = "{\"" + kind + "\":{\"id\":\"A\",\"sequence\":\"AG\",\"modifications\":[{\"modificationType\":\"ZMOD\",\"basePosition\":" + std::to_string(position) + "}]}}";
+      const std::string ccd = R"(,"userCCD":"data_ZMOD\n_chem_comp.id ZMOD\n_chem_comp.type 'RNA LINKING'\nloop_\n_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n_chem_comp_atom.pdbx_model_Cartn_x_ideal\n_chem_comp_atom.pdbx_model_Cartn_y_ideal\n_chem_comp_atom.pdbx_model_Cartn_z_ideal\nP P 0 0 0\n\"O3'\" O 1.5 0 0\nloop_\n_chem_comp_bond.atom_id_1\n_chem_comp_bond.atom_id_2\n_chem_comp_bond.value_order\nP \"O3'\" SING\n")";
+      for (bool reverse : {false, true}) {
+        const std::string pair = reverse ? R"([["A",2,"P"],["A",1,"O3'"]])" : R"([["A",1,"O3'"],["A",2,"P"]])";
+        const auto explicitBonds = values<float>(run(modified, pair, ccd), "token_bonds");
+        assert(explicitBonds != values<float>(run(modified, "", ccd), "token_bonds"));
+        assert(values<float>(run(modified, pair, ccd +
+            R"(,"_bondsAreTopology":true,"bondedAtomTypes":["covale"],"bondedAtomOrders":["sing"])") , "token_bonds") == explicitBonds);
+      }
+    }
+  }
   const auto ethane = chem::canonicallyNamed(chem::smilesComponent("CC", "LIG"));
   const auto ligand = run(protein("C") + R"(,{"ligand":{"id":"L","smiles":"CC"}})",
       R"([["A",1,"SG"],["L",1,")" + ethane.atoms.front().name + R"("]])");

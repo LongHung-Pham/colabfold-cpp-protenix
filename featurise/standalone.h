@@ -20,6 +20,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
+#include <sstream>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -34,6 +36,7 @@
 #include "bioemu2_export.h"
 #include "fetch.h"
 #include "rank.h"
+#include "species_pairing.h"
 
 namespace lf {
 
@@ -43,16 +46,74 @@ namespace lf {
 inline void writeText(const std::string& path, const std::string& text) {
   FILE* f = fopen(path.c_str(), "wb");
   if (!f) throw std::runtime_error("cannot write " + path);
-  fwrite(text.data(), 1, text.size(), f);
-  fclose(f);
+  const bool whole = fwrite(text.data(), 1, text.size(), f) == text.size();
+  if (fclose(f) != 0 || !whole) throw std::runtime_error("cannot write " + path);      // (a full disk shows at the close)
 }
 
-inline void featuriseAf3Into(const Args& args, const std::string& dir) {
+// --pair-by=species|taxid with one --a3m a chain: AlphaFold-Multimer's pairing (species_pairing.h) builds each chain's
+// paired and unpaired rows, written beside the input as pair.<n>.paired.a3m / pair.<n>.unpaired.a3m, and the featuriser
+// reads them as --paired-a3m and --a3m - the same path a caller who paired them by hand takes
+inline Args withPairing(const Args& args, const std::string& dir) {
+  const std::string key = args.option("pair-by");
+  if (key.empty()) return args;
+  if (!args.option("paired-a3m").empty()) throw std::runtime_error("--pair-by makes the paired rows: give it no --paired-a3m");
+  const auto paths = splitNonEmpty(args.option("a3m"), ',');
+  if (paths.size() < 2) throw std::runtime_error("--pair-by pairs one alignment a chain: give --a3m=<a.a3m>,<b.a3m>,...");
+  std::vector<std::string> texts;
+  for (auto& p : paths) texts.push_back(readAlignment(trimWs(p)));
+  const pairing::Paired paired = pairing::pairBySpecies(texts, key);
+  fetch::makeDirs(dir);
+  std::string a3m, pairedA3m;
+  for (size_t c = 0; c < paths.size(); ++c) {
+    const std::string stem = dir + "/pair." + std::to_string(c + 1);
+    writeText(stem + ".paired.a3m", paired.paired[c]);
+    writeText(stem + ".unpaired.a3m", paired.unpaired[c]);
+    a3m += (c ? "," : "") + stem + ".unpaired.a3m";
+    pairedA3m += (c ? "," : "") + stem + ".paired.a3m";
+  }
+  std::vector<std::string> list;
+  for (auto& f : args.list)
+    if (f.compare(0, 6, "--a3m=") != 0 && f.compare(0, 10, "--pair-by=") != 0) list.push_back(f);
+  list.push_back("--a3m=" + a3m);
+  list.push_back("--paired-a3m=" + pairedA3m);
+  printf("paired by %s: %zu rows across %zu chains (AlphaFold-Multimer's pairing)\n", key.c_str(), paired.pairs, paths.size());
+  return Args(list);
+}
+
+// chain_ids.txt: the job's chain ids in asym order, which the port's writers name its chains by (structure.h
+// loadChainNames). Always written - empty for a --sequence input - so a reused directory does not keep a job's ids.
+inline void writeChainIds(const std::string& dir, const std::vector<std::string>& ids) {
+  std::string text;
+  for (auto& id : ids) text += id + "\n";
+  writeText(dir + "/chain_ids.txt", text);
+}
+
+inline void featuriseAf3Into(const Args& given, const std::string& dir) {
+  const Args args = withPairing(given, dir);
   Af3Export out = exportAf3(args);
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fetch::makeDirs(dir);
   if (!out.pdb.empty()) writeText(dir + "/template.pdb", out.pdb);
   writeText(dir + "/components.txt", out.components);   // (always: a served job's directory is reused)
+  writeChainIds(dir, out.chainIds);
+  // --affinity (boltz2): what featurising this input again needs, for Boltz-2's affinity pass (featuriseAffinityPass) - the
+  // working directory first, then this featurisation's own flags, but for its output directory and its templates (Boltz's
+  // pass folds without them). Read by whichever process folds the directory: the command, a resident server, a batch
+  if (!args.option("affinity").empty() && args.option("affinity-coords").empty()) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) throw std::runtime_error("--affinity: cannot read the working directory");
+    std::string text = std::string(cwd) + "\n";
+    for (auto& f : args.list) {
+      if (f.compare(0, 2, "--") != 0) continue;
+      const std::string n = f.substr(2, f.find('=') == std::string::npos ? std::string::npos : f.find('=') - 2);
+      if (n == "template" || n == "search-templates" || n == "template-search-chains") continue;
+      if (f.find('\n') != std::string::npos) throw std::runtime_error("--affinity: a flag holds a line break: " + n);
+      text += f + "\n";
+    }
+    writeText(dir + "/affinity.args", text);
+  } else if (args.option("affinity-coords").empty()) {
+    std::remove((dir + "/affinity.args").c_str());       // (a served job's directory is reused)
+  }
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
   if (out.searchBlocks) {
     if (out.searchHasPaired) writeText(dir + "/search.paired.a3m", out.searchPaired);
@@ -64,10 +125,54 @@ inline void featuriseAf3Into(const Args& args, const std::string& dir) {
   fflush(stdout);
 }
 
-inline void featuriseAf2Into(const Args& args, const std::string& dir) {
+// Boltz-2's affinity pass (boltz_affinity.h): the input folded in `first` featurised again into first/affinity, cropped
+// around `binder` from the first fold's best sample (`coords`), with the flags its featurisation recorded (affinity.args),
+// the search it saved in place of a new one, and no templates. Returns the directory; with no `coords`, only checks.
+inline std::string featuriseAffinityPass(const std::string& first, const std::string& coords, const std::string& binder) {
+  const std::string record = first + "/affinity.args";
+  if (!fetch::exists(record))
+    throw std::runtime_error("--affinity: " + first + " was featurised without --affinity=" + binder + " (af3-featurise takes "
+                             "the flag too: it standardises the binder's SMILES and records how to featurise the input again)");
+  auto absolute = [](const std::string& p) {
+    char buf[PATH_MAX];
+    if (!realpath(p.c_str(), buf)) throw std::runtime_error("--affinity: cannot resolve " + p);
+    return std::string(buf);
+  };
+  const std::string firstAbs = absolute(first), dir = firstAbs + "/affinity";
+  std::istringstream in(readFile(record));
+  std::string cwd; std::getline(in, cwd);
+  const bool searched = fetch::exists(firstAbs + "/search.a3m") || fetch::exists(firstAbs + "/search.unpaired.a3m");
+  std::vector<std::string> flags = {dir};
+  std::string recorded;
+  for (std::string f; std::getline(in, f);) {
+    if (f.empty()) continue;
+    if (!f.compare(0, 11, "--affinity=")) { recorded = f.substr(11); continue; }
+    if (f == "--search" && searched) continue;
+    flags.push_back(f);
+  }
+  if (recorded != binder)
+    throw std::runtime_error("--affinity=" + binder + ": " + first + " was featurised for --affinity=" + recorded);
+  if (coords.empty()) return "";       // (the check alone)
+  const std::string coordsAbs = absolute(coords);
+  if (searched) flags.push_back("--searched=" + firstAbs);
+  flags.push_back("--affinity-coords=" + coordsAbs);
+  flags.push_back("--affinity-binder=" + binder);
+  // (its relative paths are the first featurisation's: read from its working directory, and this process's restored)
+  char here[4096];
+  if (!getcwd(here, sizeof here)) throw std::runtime_error("--affinity: cannot read the working directory");
+  const bool move = cwd != here;
+  if (move && chdir(cwd.c_str()) != 0) throw std::runtime_error("--affinity: cannot enter " + cwd + ", where " + first + " was featurised");
+  struct Back { bool on; const char* to; ~Back() { if (on && chdir(to) != 0) { perror("chdir"); std::abort(); } } } back{move, here};
+  featuriseAf3Into(Args(flags), dir);
+  return dir;
+}
+
+inline void featuriseAf2Into(const Args& given, const std::string& dir) {
+  const Args args = withPairing(given, dir);
   Af2Export out = exportAf2(args);
   fetch::makeDirs(dir);
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
+  writeChainIds(dir, out.chainIds);
   out.entries.write(dir);
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fflush(stdout);
@@ -78,12 +183,14 @@ inline void featuriseEsmfold2Into(const Args& args, const std::string& dir) {
   fetch::makeDirs(dir);
   writeText(dir + "/pdb.template", out.pdb);       // (BEFORE the entries: model.idx is what releases a waiting fold)
   writeText(dir + "/components.txt", out.components);
+  writeChainIds(dir, out.chainIds);
   out.entries.write(dir);
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fflush(stdout);
 }
 
-inline void featuriseBioemu2Into(const Args& args, const std::string& dir) {
+inline void featuriseBioemu2Into(const Args& given, const std::string& dir) {
+  const Args args = withPairing(given, dir);
   Bioemu2Export out = exportBioemu2(args);
   fetch::makeDirs(dir);
   writeText(dir + "/pdb.template", out.pdb);                     // (BEFORE the entries: model.idx releases a waiting fold)
@@ -98,10 +205,11 @@ namespace standalone {
 
 // the flags only a featuriser reads (cpp/featurise/*_export.h's args.option/has), which a port's own parser refuses
 inline const std::set<std::string>& inputFlags() {
-  static const std::set<std::string> s = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template",
+  static const std::set<std::string> s = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates", "template",
                                           "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa",
                                           "max-extra", "msa-mask", "template-pad", "no-span-chains", "ccd", "contacts",
-                                          "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out"};
+                                          "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
+                                          "max-template-date", "physicality", "prepared"};
   return s;
 }
 inline std::string flagName(const std::string& a) {
@@ -162,7 +270,8 @@ struct Run {
     std::vector<std::string> f;
     for (auto& a : list) {
       std::string n = flagName(a);
-      if (n == "model" || n == "weights-dir" || processFlags().count(n) || (inputFlags().count(n) && !alsoInput.count(n))) continue;
+      if (n == "model" || n == "weights-dir" || n == "weights" || n == "esmc-weights" || n == "esm-weights" ||   // (weightsFor)
+          processFlags().count(n) || (inputFlags().count(n) && !alsoInput.count(n))) continue;
       f.push_back(a);
     }
     return f;
@@ -193,24 +302,45 @@ inline void keepSearched(const std::string& dir, const std::string& out) {
 }
 
 // what the exit leaves behind: the searched alignment beside the structure, and no temporary directory
-// (an atexit hook, because a port ends with std::exit; it waits for the featuriser to stop writing)
+// (an atexit hook, because a port ends with std::exit)
 inline std::string CLEAN_DIR, KEEP_BESIDE;
 inline std::atomic<bool> FEATURISED{false};
+// (abandoned: a featuriser thread is still running and may create it again until this process is gone, so a detached
+// shell removes it once this process has ended)
+inline void removeInputDir(bool abandoned = false) {
+  if (CLEAN_DIR.empty()) return;
+  const std::string parent = search::shellQuote(CLEAN_DIR.substr(0, CLEAN_DIR.rfind('/')));
+  const std::string rm = abandoned ? "(while kill -0 " + std::to_string(getpid()) + " 2>/dev/null; do sleep 0.05; done; rm -rf " +
+                                         parent + ") >/dev/null 2>&1 &"
+                                   : "rm -rf " + parent;
+  if (system(rm.c_str())) {}
+}
+// 🔴 A FEATURISER STILL RUNNING AT EXIT IS ABANDONED, NEVER WAITED FOR. The tables it builds on first use (the dialects,
+// the conformers) are function statics constructed after this hook was registered, so the exit destroys them BEFORE it
+// runs: waiting here left the thread reading destroyed tables - "dialects.inc: preTrunkQuery has 9 cells for 0
+// families" after an unknown flag, and once a segfault (exit 139). A fold only ends before its input is ready when it
+// failed (a successful one returns through featuriseAndFold, which waits there instead), so: flush, drop the
+// directory, and end now, skipping the teardown - every exit from inside a fold is code 1.
 inline void cleanUp() {
-  for (int k = 0; !FEATURISED && k < 20000; ++k) usleep(1000);
-  // (a featuriser still running - the fold died first - keeps its directory: deleting it under the thread is a race)
-  if (CLEAN_DIR.empty() || !FEATURISED) return;
+  if (!FEATURISED) {
+    fflush(stdout); fflush(stderr);
+    removeInputDir(true);
+    _exit(1);
+  }
+  if (CLEAN_DIR.empty()) return;
   keepSearched(CLEAN_DIR, KEEP_BESIDE);
-  std::string parent = CLEAN_DIR.substr(0, CLEAN_DIR.rfind('/'));
-  if (system(("rm -rf " + search::shellQuote(parent)).c_str())) {}
+  removeInputDir();
 }
 
 // featurise on a thread into `run.dir`, then fold: `fold` is the port's own main, handed `foldArgs` with the
 // input directory first and --wait-input (it starts CUDA and uploads the weights meanwhile)
 inline int featuriseAndFold(Run& run, const std::function<void(const std::string&)>& featurise,
-                            std::vector<std::string> foldArgs, int (*fold)(int, char**), const char* argv0) {
-  run.dir = tempDir();
+                            std::vector<std::string> foldArgs, int (*fold)(int, char**), const char* argv0,
+                            const std::function<void(const std::string&)>& postFold = nullptr,
+                            const std::string& preDir = "") {
+  run.dir = preDir.empty() ? tempDir() : preDir;
   std::string dir = run.dir;
+  FEATURISED = false;
   if (mgRank() > 0) {             // (another rank's featuriser: this one only reads what it writes)
     FEATURISED = true;
   } else {
@@ -233,7 +363,17 @@ inline int featuriseAndFold(Run& run, const std::function<void(const std::string
   std::vector<char*> argv;
   for (auto& s : a) argv.push_back(s.data());
   argv.push_back(nullptr);
-  return fold((int)a.size(), argv.data());
+  int code = fold((int)a.size(), argv.data());
+  if (code != 0 && !FEATURISED) {      // (the fold refused - an unknown flag, say - before its input was ready: as cleanUp)
+    fflush(stdout); fflush(stderr);
+    removeInputDir(true);
+    _exit(code);
+  }
+  // (a fold that read its input is past the featuriser's last write; its thread may not have said so yet - and must
+  // before the exit starts destroying what it uses)
+  for (int k = 0; !FEATURISED && k < 20000; ++k) usleep(1000);
+  if (code == 0 && postFold && mgRank() <= 0) postFold(run.dir);
+  return code;
 }
 
 // an af2 warm-up shape from the command, as af2/fold guessed it: L,N,E,T from the sequence, the alignment's
@@ -257,11 +397,11 @@ inline std::string af2WarmShape(const Args& args) {
     if (residues.empty()) residues = first;
   }
   if (residues.empty()) return "";
-  int maxMsa = atoi(args.option("max-msa", "512").c_str()), maxExtra = atoi(args.option("max-extra", "1024").c_str());
+  const size_t templates = af2TemplateSpecs(args).size();
+  int maxMsa = af2MsaLimit(args, templates || !args.option("template-search-chains").empty());
+  int maxExtra = atoi(args.option("max-extra", "1024").c_str());
   if (args.has("search")) depth = maxMsa + maxExtra;          // (a search is usually deep)
   int n = std::min(depth, maxMsa), e = std::max(1, std::min(depth - n, maxExtra));
-  std::string t = args.option("template");
-  int templates = t.empty() ? 0 : 1 + (int)std::count(t.begin(), t.end(), ',');
   return std::to_string(residues.size()) + "," + std::to_string(n) + "," + std::to_string(e) + "," + std::to_string(templates);
 }
 

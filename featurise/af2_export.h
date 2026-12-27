@@ -1,11 +1,11 @@
 // af2/export_input.mjs, natively: AlphaFold 2's input for the CUDA port - the page's own features
 // (shared/input/a3m-features.js makeA3mFeatures: the deduplicated alignment, a seeded choice of cluster centres and
 // extra rows each pass, the masked centres, nearest-centre assignment, cluster profiles; query-only-features.js for
-// the residue numbering and chain identity), one set a pass, and the atom37 template the page builds.
+// the residue numbering and chain identity), one set a pass, and the atom37 template slots.
 //
-//   af2-featurise <out dir> (--bundle=<page bundle dir> | --weights=<export dir>) (--job=<AF3 job> | --sequence=A:B)
+//   af2-featurise <out dir> --weights=<checkpoint or export dir> (--job=<AF3 job> | --sequence=A:B)
 //                 [--a3m=<one or one a chain> [--paired-a3m=...] | --search] [--recycles=3] [--max-msa=512]
-//                 [--max-extra=1024] [--seed=0] [--msa-mask=0.15] [--template-pad=zero|gap] [--template=<file>:<chain>[@<chain>][+...]] [--template-search-chains=]
+//                 [--max-extra=1024] [--seed=0] [--use-dropout] [--msa-mask=0.15] [--template-pad=zero|gap] [--template=<file>:<chain>[@<chain>][+...][,...]] [--template-search-chains=]
 #pragma once
 #include <array>
 #include <algorithm>
@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -20,7 +21,10 @@
 #include <thread>
 #include <vector>
 
+#include "af2_seed.h"
 #include "af3_export.h"
+#include "checkpoint.h"
+#include "weights_dir.h"
 #include "jsmath.h"
 #include "search.h"
 #include "templates.h"
@@ -299,11 +303,15 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   return F;
 }
 
-struct Af2Export { Entries entries; std::vector<std::string> said; std::string searchA3m; };
+struct Af2Export { Entries entries; std::vector<std::string> said; std::string searchA3m;
+                   std::vector<std::string> chainIds; };   // (chain_ids.txt: af3_export.h's)
 
 // Structural inputs carry observed topology, including the peptide bonds AF2
 // already implies. Only those redundant edges may be omitted; absent backbone
 // atoms do not declare a break. Model numbering still preserves crop gaps.
+// A metalc bond is no peptide bond and no link: colabfold-jax leaves it out of covalent_bond_pairs, so a job carrying one
+// folds as the job without it (af2_topology_test.py test_unsupported_topology_is_refused; Expanded::coordinationBonds).
+// Ligands, the metals among them, are refused before this.
 inline void checkAf2Bonds(const Expanded& request, const Json& job) {
   const auto* topology = job.get("_bondsAreTopology");
   if (!topology || topology->kind != Json::Bool || !topology->b) {
@@ -326,19 +334,53 @@ inline void checkAf2Bonds(const Expanded& request, const Json& job) {
   }
 }
 
+constexpr size_t AF2_MAX_TEMPLATES = 4;
+
+// ColabFold reserves all four template rows even for one template. --max-msa is the
+// number of cluster centres requested by the caller and takes precedence.
+inline int af2MsaLimit(const Args& args, bool templated) {
+  return (int)jsNumberOf(args.option("max-msa", templated && args.has("defaults") ? "508" : "512"));
+}
+
+inline std::vector<std::string> af2TemplateSpecs(const Args& args) {
+  const std::string text = args.option("template");
+  // af2-featurise also calls this exporter directly, without the standalone CLI's duplicate-flag check.
+  const std::string prefix = "--template=";
+  for (const auto& flag : args.list) {
+    if (flag == "--template") throw std::runtime_error("--template takes a value");
+    if (flag.compare(0, prefix.size(), prefix) == 0 && flag.compare(prefix.size(), std::string::npos, text) != 0)
+      throw std::runtime_error("--template is given twice; use one comma-separated list");
+  }
+  auto specs = splitNonEmpty(text, ',');
+  if (specs.size() > AF2_MAX_TEMPLATES) throw std::runtime_error("AlphaFold 2 takes at most four template slots");
+  return specs;
+}
+
 inline Af2Export exportAf2(const Args& args) {
   Af2Export out;
-  std::string bundleDir = args.option("bundle"), weightsDir = args.option("weights");
-  if (bundleDir.empty() == weightsDir.empty()) throw std::runtime_error("--bundle=<page bundle dir> or --weights=<export dir>");
+  // af2-featurise also runs without the standalone CLI's flag checks.
+  const bool dropout = args.has("use-dropout");
+  long long seed = -1;
+  for (const auto& flag : args.list) {
+    if (flag.rfind("--use-dropout=", 0) == 0) throw std::runtime_error("--use-dropout takes no value");
+    if (!dropout) continue;
+    if (flag == "--seed" || (flag.rfind("--seed=", 0) == 0 && !parseAf2DropoutSeed(flag.c_str() + 7, seed)))
+      throw std::runtime_error("--use-dropout takes one --seed=N between 0 and 4294967295");
+  }
+  // --weights= names af3-any-model's checkpoint or a float32 export (weights_dir.h; --bundle= its old name)
+  std::string bundleDir, weightsDir = args.option("weights");
+  if (weightsDir.empty()) throw std::runtime_error("--weights=<dir> is required");
+  if (!isFloat32Export(weightsDir)) std::swap(bundleDir, weightsDir);
   bool isMultimer;
   if (!bundleDir.empty()) {
-    Json manifest = parseJson(readFile(bundleDir + "/manifest.json"));
-    const Json* model = manifest.get("model");
-    const Json* name = model ? model->get("name") : nullptr;
-    isMultimer = name && name->isString() && name->s.find("multimer") != std::string::npos;
+    // af3-any-model's alphafold2/<model>.bin.zst: DeepMind's checkpoint, named by its model
+    const std::string name = checkpointName(bundleDir);
+    if (name.compare(0, 6, "model_")) throw std::runtime_error(bundleDir + ": " + name + " is not an AlphaFold 2 checkpoint");
+    isMultimer = name.find("multimer") != std::string::npos;
   } else {
     isMultimer = readFile(weightsDir + "/model.idx").find("m meta/multimer 1") != std::string::npos;
   }
+  if (dropout && isMultimer) throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   std::string sequence = upper(trimWs(args.option("sequence")));
   // the templates the job carries inline, each with its mapping, lifted out before the reader sees the job
   std::vector<std::vector<JobTemplate>> jobTemplates;
@@ -346,9 +388,12 @@ inline Af2Export exportAf2(const Args& args) {
   if (!args.option("job").empty()) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     const auto text = readFile(args.option("job"));
-    Job job = jobFromJson(text, &jobTemplates);
+    // The shared job reader keeps up to the requested count. Read one extra so an oversized job is refused.
+    Job job = jobFromJson(text, &jobTemplates, AF2_MAX_TEMPLATES + 1);
+    if (jobTemplates.size() > AF2_MAX_TEMPLATES) throw std::runtime_error("AlphaFold 2 takes at most four template slots");
     for (auto& note : job.notes) out.said.push_back("job: " + note);
     Expanded request = expandEntities(job.entities);
+    out.chainIds = chainIdsByAsym(request);
     std::vector<std::string> other;
     for (auto& k : request.chainKinds) if (k != "protein" && std::find(other.begin(), other.end(), k) == other.end()) other.push_back(k);
     if (!other.empty()) {
@@ -359,7 +404,15 @@ inline Af2Export exportAf2(const Args& args) {
     if (!request.ligands.empty()) throw std::runtime_error("AlphaFold 2 folds protein chains only; this job has a ligand");
     if (!request.modifications.empty()) throw std::runtime_error("AlphaFold 2 folds the standard residues only; this job has a modified residue");
     const Json document = parseJson(text);
-    checkAf2Bonds(request, document.isArray() ? document.a.at(0) : document);
+    const Json& spec = document.isArray() ? document.a.at(0) : document;
+    checkAf2Bonds(request, spec);
+    // The general job reader floors fractional seeds. Do not silently change a dropout seed.
+    if (dropout && seed < 0 && job.hasSeed) {
+      const Json& seeds = *spec.get("modelSeeds");
+      const Json& first = seeds.isArray() ? seeds.a.at(0) : seeds;
+      if (!first.isNumber() || first.n != job.seed || first.n > 4294967295.)
+        throw std::runtime_error("--use-dropout expects an integer seed between 0 and 4294967295");
+    }
     checkConstraints(request.constraints, "", "AlphaFold 2");
     jobSeed = job.seed;
     // the page's rule (web/app.js): a job's own alignments are AlphaFold 3's and fold only with that lineage - refused
@@ -369,6 +422,10 @@ inline Af2Export exportAf2(const Args& args) {
         throw std::runtime_error("the job's own alignments are AlphaFold 3's - fold it with cf-af3, or name an alignment with --a3m or --search");
     sequence = request.sequence;
   }
+  const auto specs = af2TemplateSpecs(args);
+  const auto searchChains = splitNonEmpty(args.option("template-search-chains"), ',');
+  if (!jobTemplates.empty() && (!specs.empty() || !searchChains.empty()))
+    throw std::runtime_error("the job carries its templates; --template and --template-search-chains would add others");
   std::string a3mPath = args.option("a3m");
   if (sequence.empty() && a3mPath.empty()) throw std::runtime_error("--sequence or --a3m names the input");
   if (args.has("search") && sequence.empty()) throw std::runtime_error("--search needs --sequence");
@@ -394,19 +451,21 @@ inline Af2Export exportAf2(const Args& args) {
         throw std::runtime_error(std::to_string(paths.size()) + " alignments for " + std::to_string(chains.size()) + " chains");
       auto pairedPaths = splitOn(args.option("paired-a3m"), ',');
       std::vector<std::string> paired, chainA3ms;
-      for (size_t i = 0; i < chains.size(); ++i) paired.push_back(i < pairedPaths.size() && !pairedPaths[i].empty() ? readFile(pairedPaths[i]) : "");
-      for (auto& p : paths) chainA3ms.push_back(readFile(p));
+      for (size_t i = 0; i < chains.size(); ++i) paired.push_back(i < pairedPaths.size() && !pairedPaths[i].empty() ? readAlignment(pairedPaths[i]) : "");
+      for (auto& p : paths) chainA3ms.push_back(readAlignment(p));
+      bool any = false;
       for (size_t i = 0; i < chains.size(); ++i) {
         validateA3mQuery(chainA3ms[i], chains[i]);
-        if (!trimWs(paired[i]).empty()) validateA3mQuery(paired[i], chains[i]);
+        if (!trimWs(paired[i]).empty()) {
+          validateA3mQuery(paired[i], chains[i]);
+          any = true;
+        }
       }
-      std::map<std::string, std::string> pairedBySequence;
-      bool any = false;
-      for (auto& t : paired) if (!trimWs(t).empty()) any = true;
-      if (any) for (size_t i = 0; i < chains.size(); ++i) pairedBySequence[chains[i]] = paired[i];
-      a3m = search::mergeSearchedChains(chains, chainA3ms, pairedBySequence, isMultimer ? "multimer" : "monomer").a3m;
+      // Explicit A3Ms belong to chain copies, even when their query sequences match.
+      a3m = search::mergeByChain(chainA3ms, isMultimer ? "multimer" : "monomer", any,
+                                 [&](size_t c) -> const std::string& { return paired[c]; }).a3m;
     } else if (!a3mPath.empty()) {
-      a3m = readFile(a3mPath);
+      a3m = readAlignment(a3mPath);
       // ColabFold's "#<lengths>\t<copies>" line is all that tells its complex's alignment from one chain's
       int length = 0, copies = 1; char next = 0;
       if (chains.empty() && sscanf(a3m.c_str(), "#%d%c%d", &length, &next, &copies) == 3 && (next == ',' || (next == '\t' && copies > 1)))
@@ -434,9 +493,13 @@ inline Af2Export exportAf2(const Args& args) {
     o.chainSequences = chains;
   }
   o.recycles = (int)jsNumberOf(args.option("recycles", "3"));
-  o.maxMsa = (int)jsNumberOf(args.option("max-msa", "512"));
+  const size_t slotCount = std::max({specs.size(), jobTemplates.size(), size_t(!searchChains.empty())});
+  o.maxMsa = af2MsaLimit(args, slotCount != 0);
   o.maxExtra = (int)jsNumberOf(args.option("max-extra", "1024"));
-  o.seed = jsNumberOf(args.option("seed", jsNumber(jobSeed)));
+  if (dropout) {
+    o.seed = seed < 0 ? jobSeed : seed;
+    out.entries.m("meta/dropout_seed", o.seed);
+  } else o.seed = jsNumberOf(args.option("seed", jsNumber(jobSeed)));
   o.maskFraction = jsNumberOf(args.option("msa-mask", "0.15"));
   o.multimerClustering = isMultimer;    // (export_input.mjs: multimerClustering)
   Af2Features F = makeA3mFeatures(a3m, o);
@@ -469,94 +532,93 @@ inline Af2Export exportAf2(const Args& args) {
     E.t(f + "extra_deletion_value", std::move(p.extraDeletionValue));
     E.t(f + "extra_msa_mask", std::move(p.extraMsaMask));
   }
-  // --template: one slot, its parts aligned to their chains in the atom37 layout; --template-search-chains: the search's
-  // best hit for each listed chain, in the same slot
-  auto specs = splitNonEmpty(args.option("template"), ',');
-  auto searchChains = splitNonEmpty(args.option("template-search-chains"), ',');
+  // Each chain's k-th template belongs to slot k. Search hits join the first slot.
   const std::string templatePad = args.option("template-pad", "zero");
   if (templatePad != "gap" && templatePad != "zero") throw std::runtime_error("--template-pad is gap or zero, not " + templatePad);
   if (!searchChains.empty() && !searched) throw std::runtime_error("--template-search-chains needs --search: the hits come from that search");
-  if (specs.size() > 1) throw std::runtime_error("AlphaFold 2 takes one template slot: join its parts with '+'");
-  // a job's own templates are the one slot too, aligned by the job's own mapping, never beside --template
-  if (jobTemplates.size() > 1) throw std::runtime_error("AlphaFold 2 takes one template a chain; the job gives a chain more than one");
-  if (!jobTemplates.empty() && (!specs.empty() || !searchChains.empty()))
-    throw std::runtime_error("the job carries its templates; --template and --template-search-chains would add others to its slot");
-  if (!specs.empty() || !searchChains.empty() || !jobTemplates.empty()) {
+  if (slotCount) {
     std::vector<int> offsets;
-    { int at = 0; for (auto& c : chains) { offsets.push_back(at); at += (int)c.size(); } }
-    struct Part { std::string text; bool hasChain; std::string chain; int at; std::string label;
-                  const std::vector<std::pair<int, int>>* mapping = nullptr; };
-    std::vector<Part> searchParts;
-    for (auto& c : searchChains) {
-      int at = (int)jsNumberOf(c);
-      auto it = hits.find(at);
-      if (it == hits.end() || it->second.empty()) throw std::runtime_error("the search found no template for chain " + std::to_string(at + 1));
-      const search::Hit& best = it->second[0];
-      auto structures = search::fetchTemplates({best.target});
-      auto st = structures.find(best.id);
-      if (st == structures.end()) throw std::runtime_error("no structure came back for " + best.target);
-      searchParts.push_back({st->second, true, best.chain, at, best.target});
-    }
-    std::string spec = specs.empty() ? "" : specs[0];
-    std::vector<Part> parts;
-    if (!spec.empty()) {
-      if (spec.find('@') != std::string::npos) {
-        for (auto& part : splitOn(spec, '+')) {
-          auto pieces = splitOn(part, '@');
-          std::string where = pieces[0];
-          size_t cut = where.rfind(':');
-          std::string path = cut == std::string::npos ? where.substr(0, where.empty() ? 0 : where.size() - 1) : where.substr(0, cut);
-          std::string chain = cut == std::string::npos ? where : where.substr(cut + 1);
-          parts.push_back({readFile(path), !chain.empty(), chain, templateQueryChain(pieces.size() > 1 ? pieces[1] : ""), ""});
-        }
-      } else {
-        auto halves = splitOn(spec, ':');
-        std::string path0 = halves[0], chains0 = halves.size() > 1 ? halves[1] : "";
-        auto list = splitOn(chains0, '+');
-        std::string text = readFile(path0);
-        for (size_t at = 0; at < list.size(); ++at) parts.push_back({text, !list[at].empty(), list[at], (int)at, ""});
-      }
-    }
-    for (auto& p : searchParts) parts.push_back(p);
-    if (!jobTemplates.empty()) {
-      for (auto& t : jobTemplates[0]) parts.push_back({t.text, false, "", t.chain, t.label, t.hasMapping ? &t.mapping : nullptr});
-    }
-    std::set<int> taken;
-    std::vector<Built> built;
     std::string joined;
-    for (auto& c : chains) joined += c;
-    for (auto& p : parts) {
-      if (!isMultimer && p.at != 0) throw std::runtime_error("AlphaFold 2's monomer takes a template on its one chain only");
-      if (p.at >= (int)chains.size()) throw std::runtime_error("template 0: no query chain " + std::to_string(p.at));
-      if (taken.count(p.at)) throw std::runtime_error("AlphaFold 2 takes one template a chain; chain " + std::to_string(p.at + 1) + " has two");
-      taken.insert(p.at);
-      BuildOptions bo;
-      bo.text = p.text;
-      bo.chain = p.hasChain ? &p.chain : nullptr;
-      bo.query = isMultimer ? chains[p.at] : joined;
-      bo.offset = isMultimer ? offsets[p.at] : 0;
-      bo.tokens = L;
-      bo.atom37 = true;
-      bo.mapping = p.mapping;
-      built.push_back(buildTemplate(bo));
+    for (const auto& chain : chains) { offsets.push_back((int)joined.size()); joined += chain; }
+    std::vector<int> aatype;
+    std::vector<float> positions, mask;
+    aatype.reserve(slotCount * L);
+    positions.reserve(slotCount * L * 37 * 3);
+    mask.reserve(slotCount * L * 37);
+    for (size_t k = 0; k < slotCount; ++k) {
+      std::set<int> taken;
+      std::vector<Built> built;
+      std::string described;
+      auto addPart = [&](const std::string& text, const std::string& chain, int at,
+                         const std::vector<std::pair<int, int>>* mapping = nullptr) {
+        if (!isMultimer && at != 0) throw std::runtime_error("AlphaFold 2's monomer takes a template on its one chain only");
+        if (at < 0 || at >= (int)chains.size()) throw std::runtime_error("template " + std::to_string(k) + ": no query chain " + std::to_string(at));
+        if (!taken.insert(at).second) throw std::runtime_error("template slot " + std::to_string(k) + " has two parts for query chain " + std::to_string(at));
+        BuildOptions bo;
+        bo.text = text;
+        bo.chain = chain.empty() ? nullptr : &chain;
+        bo.query = isMultimer ? chains[at] : joined;
+        bo.offset = isMultimer ? offsets[at] : 0;
+        bo.tokens = L;
+        bo.atom37 = true;
+        bo.mapping = mapping;
+        built.push_back(buildTemplate(bo));
+      };
+      if (!specs.empty()) {
+        const auto& spec = specs[k];
+        described = spec;
+        if (spec.find('@') != std::string::npos) {
+          for (const auto& part : splitOn(spec, '+')) {
+            auto pieces = splitOn(part, '@');
+            const std::string& where = pieces[0];
+            if (where.empty() || pieces.size() > 2)
+              throw std::runtime_error("invalid --template part: " + part);
+            size_t cut = where.rfind(':');
+            std::string chain = cut == std::string::npos ? "" : where.substr(cut + 1);
+            addPart(readFile(where.substr(0, cut)), chain, pieces.size() == 2 ? templateQueryChain(pieces[1]) : 0);
+          }
+        } else {
+          // Shorthand: file:A+B puts A on query chain 0 and B on query chain 1.
+          auto halves = splitOn(spec, ':');
+          if (halves.size() > 2) throw std::runtime_error("invalid --template slot: " + spec);
+          auto list = splitOn(halves.size() > 1 ? halves[1] : "", '+');
+          std::string text = readFile(halves[0]);
+          for (size_t at = 0; at < list.size(); ++at) addPart(text, list[at], (int)at);
+        }
+      }
+      if (!jobTemplates.empty()) {
+        for (const auto& t : jobTemplates[k]) {
+          addPart(t.text, "", t.chain, t.hasMapping ? &t.mapping : nullptr);
+          described += (described.empty() ? "" : " + ") + t.label + " of chain " + std::to_string(t.chain + 1);
+        }
+      }
+      if (k == 0) for (const auto& c : searchChains) {
+        int at = templateQueryChain(c);
+        auto it = hits.find(at);
+        if (it == hits.end() || it->second.empty()) throw std::runtime_error("the search found no template for chain " + std::to_string(at + 1));
+        const search::Hit& best = it->second[0];
+        auto structures = search::fetchTemplates({best.target});
+        auto st = structures.find(best.id);
+        if (st == structures.end()) throw std::runtime_error("no structure came back for " + best.target);
+        addPart(st->second, best.chain, at);
+        described += (described.empty() ? "" : " + ") + std::string("search hit ") + best.target;
+      }
+      TemplateSlot slot = built.size() == 1 ? std::move(built[0].slot) : mergeAtom37Templates(built, L);
+      // AlphaFold-Multimer pads uncovered chains with residue type 0; --template-pad=gap leaves them gaps.
+      if (templatePad == "zero" && isMultimer) {
+        for (size_t at = 0; at < chains.size(); ++at)
+          if (!taken.count((int)at)) std::fill_n(slot.aatype.begin() + offsets[at], chains[at].size(), 0);
+      }
+      std::string label = slotCount == 1 ? "template" : "template " + std::to_string(k);
+      out.said.push_back(label + ": " + described + ", " + std::to_string(slot.covered) + " residues, " + std::to_string(slot.atoms) + " atoms");
+      aatype.insert(aatype.end(), slot.aatype.begin(), slot.aatype.end());
+      positions.insert(positions.end(), slot.atomPositions.begin(), slot.atomPositions.end());
+      mask.insert(mask.end(), slot.atomMask.begin(), slot.atomMask.end());
     }
-    TemplateSlot slot = built.size() == 1 ? built[0].slot : mergeAtom37Templates(built, L);
-    // a chain the slot does not cover is restype 0, as AlphaFold-Multimer's own pipeline pads it (msa_pairing._pad_templates)
-    // and as ColabFold's all-alanine mock template has it; --template-pad=gap leaves it gaps, as the page does
-    if (templatePad == "zero" && isMultimer) {
-      for (size_t at = 0; at < chains.size(); ++at)
-        if (!taken.count((int)at)) std::fill(slot.aatype.begin() + offsets[at], slot.aatype.begin() + offsets[at] + (long)chains[at].size(), 0);
-    }
-    std::string described = spec;
-    for (auto& p : searchParts) described += (described.empty() ? "" : " + ") + ("search hit " + p.label);
-    if (!jobTemplates.empty()) {
-      for (auto& t : jobTemplates[0]) described += (described.empty() ? "" : " + ") + (t.label + " of chain " + std::to_string(t.chain + 1));
-    }
-    out.said.push_back("template: " + described + ", " + std::to_string(slot.covered) + " residues, " + std::to_string(slot.atoms) + " atoms");
-    E.i("t/aatype", slot.aatype);
-    E.t("t/positions", slot.atomPositions);
-    E.t("t/mask", slot.atomMask);
-    E.m("meta/templates", 1);
+    E.i("t/aatype", std::move(aatype));
+    E.t("t/positions", std::move(positions));
+    E.t("t/mask", std::move(mask));
+    E.m("meta/templates", slotCount);
   }
   if (!weightsDir.empty()) {
     std::string w = weightsDir;

@@ -1359,6 +1359,16 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
     vector<int> members;
     for (size_t i = 0; i < n; ++i) if (!cIdx[i] && indexGroups[i] == gid) members.push_back((int)i);
     AtomArray motif = slice(a, members);
+    // upstream's `assert motif.is_polymer.all(), "Cannot unindex non-polymers!"`: a ligand or an ion in an
+    // unindexed group is refused, on the spec path and the annotated-CIF path alike. Without it such a job was
+    // designed, the ligand's atoms grafted by the insertion head as though they were a motif residue's
+    // (ValidateBatchInvariants' atomized_must_be_indexed cannot catch it, upstream's or this port's: the 36
+    // atom37 slots an atomised token does not fill are padded True, so its `any` is true however it is indexed)
+    for (size_t i = 0; i < motif.n(); ++i) {
+      if (motif.site.isPolymer[i]) continue;
+      fprintf(stderr, "Cannot unindex non-polymers!\n");   // (upstream's sentence: the refusal gates compare it)
+      exit(1);
+    }
 
     vector<string> motifChains;
     for (size_t i = 0; i < motif.n(); ++i) {

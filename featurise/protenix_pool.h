@@ -11,7 +11,8 @@
 //     dropped, and paired rows all gap over the chains dropped
 //   crop: paired to 8,192, unpaired to 16,384 less the paired; stacked side by side, row k beside row k; the paired rows
 //     first. A non-protein chain's rows that are all gap in its columns read its query
-// Its codes are mapped to AlphaFold 3's (gap 21; RNA 22-25; both nucleic unknowns 30); the profile likewise.
+// Build the alignment and profile in the shared alphabet (gap 21, RNA 22-25, both nucleic unknowns 30).
+// Export restores the distinct DNA unknown in the MSA after computing the 31-class profile.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -94,11 +95,14 @@ inline PxFeat pxFeaturize(const PxMsa& m, const std::string& kind) {
 struct PxChain { std::string sequence, kind, paired, unpaired; };
 
 // replaces the batch's MSA with Protenix's; `chains` one per fold chain (polymer chains in order). False, the batch
-// untouched, when no protein chain has an alignment
+// untouched, when no protein or RNA chain has an alignment
 inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
   const int T = b.tokens, C = (int)chains.size();
   bool any = false;
-  for (auto& c : chains) if (c.kind == "protein" && (pxParse(c.unpaired).seqs.size() > 1 || pxParse(c.paired).seqs.size() > 1)) any = true;
+  for (auto& c : chains)
+    if ((c.kind == "protein" && (pxParse(c.unpaired).seqs.size() > 1 || pxParse(c.paired).seqs.size() > 1)) ||
+        (c.kind == "rna" && pxParse(c.unpaired).seqs.size() > 1))
+      any = true;
   if (!any) return false;
   std::set<std::string> uniqueProteins;
   for (auto& c : chains) if (c.kind == "protein") uniqueProteins.insert(c.sequence);
@@ -228,6 +232,16 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
     b.deletionMean[t] = (float)delMean[c][k];
   }
   return true;
+}
+
+// Protenix projections read the DNA unknown from the otherwise unused
+// MSA alphabet slot 31. Class 30 is the RNA unknown.
+inline void protenixMsaDnaUnknown(Batch& b) {
+  for (int t = 0; t < b.tokens; ++t) if (b.isDna[t] && b.residueOfToken[t] >= 0)   // (a DNA column: not a free DN ligand, OpenDDE 1.1.0)
+    for (int r = 0; r < b.sequences; ++r) {
+      auto& code = b.msa[(size_t)r * b.tokens + t];
+      if (code == 30) code = 31;
+    }
 }
 
 }  // namespace lf

@@ -1,6 +1,7 @@
 // Annotated CIF and file-backed JSON preparation for the native ports. The
 // product is the existing native job dialect, never a Python/JAX Input object.
 #pragma once
+#include "af2_export.h"
 #include "input_files.h"
 #include "input_stereo.h"
 #include "af3_export.h"
@@ -9,6 +10,60 @@
 namespace lf::input {
 inline bool af2(const std::string& model) { return model == "af2_ptm" || model == "af2_multimer"; }
 inline bool ef2(const std::string& model) { return model.rfind("esmfold2", 0) == 0; }
+inline bool ef2ReadsNoAlignment(const std::string& model) {
+  return model == "esmfold2_lm600m" || model == "esmfold2_lm300m";
+}
+inline bool isCifPath(const std::string& path) {
+  std::string lower = path;
+  for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+  auto ends = [&](const std::string& s) { return lower.size() >= s.size() && lower.compare(lower.size() - s.size(), s.size(), s) == 0; };
+  for (const char* ext : {".gz", ".zst", ".xz"}) if (ends(ext)) { lower.resize(lower.size() - std::strlen(ext)); break; }
+  return ends(".cif") || ends(".mmcif");
+}
+inline std::string pathStem(const fs::path& path) {
+  std::string name = path.filename().string(), lower = name;
+  for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
+  for (const char* ext : {".gz", ".zst", ".xz"}) {
+    const size_t n = std::strlen(ext);
+    if (lower.size() > n && lower.compare(lower.size() - n, n, ext) == 0) {
+      name.resize(name.size() - n);
+      break;
+    }
+  }
+  return fs::path(name).stem().string();
+}
+inline int parseSeedToken(const std::string& raw, const std::string& where) {
+  if (raw.empty() || !std::all_of(raw.begin(), raw.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+    throw std::runtime_error(where + " must be a whole number >= 0");
+  long long v = 0;
+  try { v = std::stoll(raw); } catch (...) { throw std::runtime_error(where + " is out of range"); }
+  if (v < 0 || v > INT32_MAX) throw std::runtime_error(where + " must be a whole number >= 0");
+  return (int)v;
+}
+inline std::string canonicalFamily(const std::string& port, const std::string& model) {
+  if (port == "af2") return model.find("multimer") != std::string::npos ? "af2_multimer" : "af2_ptm";
+  if (port == "bioemu2") return "bioemu2";
+  if (port == "ef2") {
+    if (model == "ef2-fast-600m") return "esmfold2_lm600m";
+    if (model == "ef2-fast-300m") return "esmfold2_lm300m";
+    if (model == "ef2-fast") return "esmfold2_fast";
+    if (model == "ef2") return "esmfold2";
+    if (model == "ef2.1-fast") return "esmfold2_1_fast";
+    if (model == "ef2.1") return "esmfold2_1";
+    return model;
+  }
+  if (model == "af3") return "alphafold3";
+  if (model == "rf3") return "rosettafold3";
+  if (model == "chai") return "chai1";
+  if (model == "protenix_v2") return "protenix2";
+  return model;
+}
+inline bool supportsRnaMsa(const std::string& model) {
+  if (af2(model) || ef2(model) || model == "bioemu2") return false;
+  const auto& D = familyFor(canonicalFamily("af3", model));
+  if (D.msaFree || D.chaiMsaFeatures) return false;
+  return !D.proteinOnlyMsa || D.familyMsa == "rosettafold3";
+}
 
 // RFD4 design annotations travel with predictions for downstream scoring. Only
 // coordinate targets below become folding features; model controls remain explicit.
@@ -60,8 +115,8 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
         " has aligned length " + std::to_string(width) + "; expected " + std::to_string(length));
   };
   while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.empty()) continue;
+    line = trimWs(line);
+    if (line.empty() || line[0] == '#') continue;
     if (line[0] == '>') { check(); ++row; width = 0; }
     else {
       if (!row) throw std::runtime_error(where + " must be FASTA/A3M text beginning with >");
@@ -132,9 +187,12 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         if (msa->isNull()) throw std::runtime_error(std::string(pair.first) +
             ": null requests a database search; the native resident API requires resolved A3M (or '' for no search)");
         const auto text = string(msa, pair.first);
-        if (ef2(model) && !text.empty()) throw std::runtime_error("Native ESMFold2 has no encoder for supplied MSA");
-        if (kind == "rna" && !text.empty() && model != "alphafold3" && model != "af3" && model != "rosettafold3")
+        if (ef2ReadsNoAlignment(model) && !text.empty())
+          throw std::runtime_error(model + " has no encoder for supplied MSA");
+        if (kind == "rna" && !text.empty() && !supportsRnaMsa(model))
           throw std::runtime_error(model + " has no encoder for supplied RNA MSA");
+        if (ef2(model) && kind != "protein" && !text.empty())
+          throw std::runtime_error(model + " has no encoder for supplied " + kind + " MSA");
         validateMsa(text, sequence.size(), pair.first);
       }
     }
@@ -143,7 +201,8 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
       if (!templates->isArray()) throw std::runtime_error("templates must be a list");
       if (!templates->a.empty() && !annotatedPolicy(model).templates)
         throw std::runtime_error(model + " has no encoder for a coordinate template");
-      if (af2(model) && templates->a.size() > 1) throw std::runtime_error("Native AlphaFold 2 supports at most one template per chain");
+      if (af2(model) && templates->a.size() > AF2_MAX_TEMPLATES)
+        throw std::runtime_error("AlphaFold 2 takes at most four template slots");
       for (auto& t : field(body, "templates").a) {
         keys(t, {"mmcif", "mmcifPath", "queryIndices", "templateIndices", "coordinateTarget"}, "template");
         fileField(t, "mmcif", "mmcifPath", source);
@@ -192,20 +251,24 @@ inline void expandCrosslinks(Json& job) {
     const auto& ligand = expanded.ligands[i];
     size_t next = ids.size() + 1;
     std::string id;
-    do { id = chainLabel((int)next++); } while (std::find(ids.begin(), ids.end(), id) != ids.end());
+    do { id = outputChainLabel((int)next++, {}); } while (std::find(ids.begin(), ids.end(), id) != ids.end());
     ids.push_back(id);
     Json body = object(), entry = object(), codes = array();
     codes.a.push_back(value(ligand.code)); field(body,"id")=value(id); field(body,"ccdCodes")=codes;
     field(entry,"ligand")=body; field(job,"sequences").a.push_back(entry);
-    if (addedCodes.insert(ligand.code).second) ccd += *crosslinkerComponent(ligand.code);
+    if (addedCodes.insert(ligand.code).second) {
+      if (!ccd.empty() && ccd.back() != '\n') ccd += '\n';
+      ccd += *crosslinkerComponent(ligand.code);
+    }
   }
   const size_t oldBonds = Json::absent(job.get("bondedAtomPairs")) ? 0 : job.get("bondedAtomPairs")->a.size();
+  const size_t oldCovalent = oldBonds >= expanded.coordinationBonds.size() ? oldBonds - expanded.coordinationBonds.size() : 0;
   for (const auto* key : {"bondedAtomPairs", "bondedAtomTypes", "bondedAtomOrders"})
     if (Json::absent(job.get(key))) {
       field(job,key)=array();
       if (std::string(key)!="bondedAtomPairs") field(job,key).a.assign(oldBonds,value(std::string(key)=="bondedAtomTypes"?"covale":"?"));
     }
-  for (size_t i = oldBonds; i < expanded.bonds.size(); ++i) {
+  for (size_t i = oldCovalent; i < expanded.bonds.size(); ++i) {
     const auto& bond = expanded.bonds[i];
     Json pair = array();
     for (const auto& end : {bond.from,bond.to}) {
@@ -236,6 +299,32 @@ struct SourceResidue {
   std::vector<int> atoms;
 };
 
+// Named heavy-atom graph, independent of coordinates, row order and hydrogens.
+inline std::vector<std::array<std::string,4>> referenceGraph(const Block& block) {
+  std::vector<std::array<std::string,4>> graph;
+  std::set<std::string> heavy;
+  if (!block.count("chem_comp_atom")) return graph;
+  const auto& atoms = block.at("chem_comp_atom");
+  for (size_t i = 0; i < atoms.at("atom_id").size(); ++i) {
+    const auto element = upper(at(atoms, "type_symbol", i)), name = at(atoms, "atom_id", i);
+    if (element == "H" || element == "D" || element == "T") continue;
+    const auto charge = rfd4p::cif::safeFloat(at(atoms, "charge", i));
+    if (!std::isfinite(charge) || !heavy.insert(name).second) return {};
+    graph.push_back({"atom", name, element, std::to_string(charge)});
+  }
+  if (block.count("chem_comp_bond")) {
+    const auto& bonds = block.at("chem_comp_bond");
+    for (size_t i = 0; i < bonds.at("atom_id_1").size(); ++i) {
+      const auto a = at(bonds, "atom_id_1", i), b = at(bonds, "atom_id_2", i);
+      if (!heavy.count(a) || !heavy.count(b)) continue;
+      const auto order = upper(at(bonds, "pdbx_aromatic_flag", i)) == "Y" ? "AROM" : upper(at(bonds, "value_order", i));
+      graph.push_back({"bond", std::min(a,b), std::max(a,b), order});
+    }
+  }
+  std::sort(graph.begin(), graph.end());
+  return graph;
+}
+
 // RCSB coordinate files include complete component graphs but often no reference
 // coordinates. Reuse a named dictionary entry only when every declared chemical
 // field and the complete atom/bond inventory agree; never replace custom chemistry.
@@ -246,7 +335,24 @@ inline std::string structuralReference(const Block& entry, const std::string& co
   for (const auto& [key, values] : atoms)
     if (key.find("Cartn_") != std::string::npos)
       for (const auto& v : values) coordinates |= std::isfinite(rfd4p::cif::safeFloat(v));
-  if (coordinates) return serialize(entry, code);
+  if (coordinates) {
+    Block completed = entry;
+    // AtomWorks omits this field. Recover only missing metadata from an unchanged
+    // named graph; preserve explicit unknowns and every authored coordinate.
+    if (!entry.at("chem_comp").count("one_letter_code")) {
+      std::string text;
+      try { text = source.file.empty() ? ccdText(code, false) : ccdFileText(source.file, code); }
+      catch (const std::runtime_error&) {} // A complete custom component needs no dictionary.
+      if (!text.empty()) {
+        const auto reference = cif(text);
+        const auto graph = referenceGraph(entry);
+        if (!graph.empty() && graph == referenceGraph(reference) && reference.count("chem_comp") &&
+            reference.at("chem_comp").count("one_letter_code"))
+          completed["chem_comp"]["one_letter_code"] = reference.at("chem_comp").at("one_letter_code");
+      }
+    }
+    return serialize(completed, code);
+  }
   const auto text = source.file.empty() ? ccdText(code) : ccdFileText(source.file, code);
   const auto reference = cif(text);
   auto mismatch = [&]() { throw std::runtime_error(code + ": incomplete reference conflicts with the named CCD; provide a complete custom CCD"); };
@@ -280,6 +386,7 @@ inline std::string structuralReference(const Block& entry, const std::string& co
         if (!left->second.count(field)) continue;
         const auto value = at(left->second, field, i);
         if (std::string(field) == "charge" && absent(value)) mismatch();
+        if (std::string(field) == "pdbx_stereo_config" && absent(value)) continue;
         if (upper(value) != upper(at(right->second, field, found->second))) mismatch();
       }
     }
@@ -295,12 +402,18 @@ inline std::vector<rfd4p::cif::Bond> structuralBonds(rfd4p::cif::AtomSite& atoms
   return rfd4p::cif::buildBonds(atoms, normalized);
 }
 
+// A structure given as a job folds without its waters, as stock AlphaFold 3's from_mmcif
+// (include_water=False) and residue_names.WATER_TYPES have it. A JSON job that names a water as a
+// ligand is a declaration and is not filtered here.
+inline bool isWater(const std::string& code) { return code == "HOH" || code == "DOD"; }
+
 inline void validateAtomIdentities(const rfd4p::cif::AtomSite& atoms, const ComponentSource& components,
                                    const std::string& model) {
   std::map<std::pair<std::string, bool>, Component> references;
   const auto& standard = standardComponentTexts();
   for (size_t i = 0; i < atoms.n; ++i) {
     if (rfd4p::links::isHydrogen(atoms.element[i])) continue; // Predictors consume heavy atoms.
+    if (isWater(atoms.resName[i])) continue;                    // Dropped by structural().
     const auto& code = atoms.resName[i];
     // Canonical polymers use fixed exporter tables; BioEmu also uses these for
     // canonical CCD ligands. All other entries follow ComponentSource precedence.
@@ -321,6 +434,8 @@ inline void validateAtomIdentities(const rfd4p::cif::AtomSite& atoms, const Comp
 }
 
 inline Prepared structural(const Block& block, const Json& control, const Args& args, const fs::path& path) {
+  if (block.count("folding_residue_aliases"))
+    throw std::runtime_error("Native folding cannot consume JAX-prepared residue aliases; use the original CIF");
   Prepared out; out.source = block;
   if (!block.count("atom_site")) throw std::runtime_error("A sequence-only CIF requires folding_input mode=json");
   auto atoms = rfd4p::cif::readAtomSite(block);
@@ -347,9 +462,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   ComponentSource components(args);
   components.annotated = true;
   std::string userCcd;
-  std::set<std::string> needed(atoms.resName.begin(), atoms.resName.end());
-  std::set<std::string> entities;
-  for (auto row : atoms.selected) entities.insert(at(block.at("atom_site"), "label_entity_id", row));
+  std::set<std::string> needed, entities;
+  for (size_t i = 0; i < atoms.n; ++i) if (!isWater(atoms.resName[i])) {
+    needed.insert(atoms.resName[i]);
+    entities.insert(at(block.at("atom_site"), "label_entity_id", atoms.selected[i]));
+  }
   if (block.count("entity_poly_seq")) {
     const auto& seq = block.at("entity_poly_seq");
     if (seq.count("mon_id")) for (size_t i = 0; i < seq.at("mon_id").size(); ++i)
@@ -376,13 +493,15 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   if (!userCcd.empty()) components.addUserCcd(userCcd);
   validateAtomIdentities(atoms, components, args.option("family", "alphafold3"));
   std::vector<SourceResidue> residues;
-  std::vector<int> atomResidue(atoms.n);
+  std::vector<int> atomResidue(atoms.n, -1);  // -1: a dropped water
+  int waters = 0;
   std::map<std::string, std::vector<int>> chainResidues;
   std::vector<std::string> chainOrder;
   std::set<std::tuple<std::string, int, std::string, std::string>> seen;
   const auto starts = rfd4p::cif::residueSegments(atoms);
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int first = starts[r];
+    if (isWater(atoms.resName[first])) { ++waters; continue; }
     SourceResidue res{atoms.chainId[first], componentKind(atoms, first), atoms.resName[first],
         atoms.resId[first], atoms.authSeqId[first], atoms.insCode[first], {}};
     if (!seen.emplace(res.chain, res.label, res.insertion, res.code).second)
@@ -396,6 +515,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     }
     residues.push_back(res);
   }
+  if (waters) fprintf(stderr, "job: dropped %d water%s, as AlphaFold 3 does\n", waters, waters == 1 ? "" : "s");
   auto bonds = structuralBonds(atoms, block);
   // Keep typed authored edges; inferred polymer edges are also part of the
   // structural topology. Metal coordination is refused by resolveJson below.
@@ -407,7 +527,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     for (size_t i = 0; i < rs.size(); ++i) position[rs[i]] = (int)i + 1;
   for (const auto& b : bonds) {
     int l = atomResidue[b.u], r = atomResidue[b.v];
-    if (l == r) continue;
+    if (l == r || l < 0 || r < 0) continue;  // within a residue, or to a dropped water
     if (annotatedPolicy(model).singleInterResidue && b.type != rfd4p::tables::BT_ANY && b.type != rfd4p::tables::BT_SINGLE)
       throw std::runtime_error(model + " supports only single inter-residue bonds");
     // These families retain standard proteins as one token per residue.
@@ -450,7 +570,13 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       }
     }
   };
-  annotation("condition_coordinate_1_atom", 3, [&](int i, int k, const std::string& s) { coordinates[3*i+k] = absent(s) ? NAN : jsNumberOf(s); });
+  auto target = [](const std::string& s) -> double {
+    if (absent(s) || s == "nan" || s == "NaN") return NAN;
+    const double value = jsNumberOf(s);
+    if (!std::isfinite(value)) throw std::runtime_error("Invalid coordinate target: " + s);
+    return value;
+  };
+  annotation("condition_coordinate_1_atom", 3, [&](int i, int k, const std::string& s) { coordinates[3*i+k] = target(s); });
   const auto annotations = rfd4p::cif::readAnnotations(atoms, block, atoms.selected);
   if (block.at("atom_site").count("mask_coordinate_1_atom")) {
     auto it = annotations.floats.find("condition_coordinate_1_atom");
@@ -458,7 +584,13 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   }
   annotation("condition_CoordinateGroup_1_atom", 1, [&](int i, int, const std::string& s) { group[i] = integer(number(jsNumberOf(s)), "coordinate group", -1); });
   std::vector<double> internal(atoms.n * 3, NAN);
-  annotation("condition_InternalCoordinate_1_atom", 3, [&](int i, int k, const std::string& s) { internal[3*i+k] = absent(s) ? NAN : jsNumberOf(s); });
+  // Saved targets and source coordinates can be in unrelated frames. Fall back
+  // to the source only when the entire group has no saved coordinates.
+  std::set<int> savedGroups;
+  annotation("condition_InternalCoordinate_1_atom", 3, [&](int i, int k, const std::string& s) {
+    internal[3*i+k] = target(s);
+    if (std::isfinite(internal[3*i+k])) savedGroups.insert(group[i]);
+  });
   std::map<std::string, std::set<int>> frames;
   for (size_t i = 0; i < atoms.n; ++i) {
     int finite = 0, missing = 0;
@@ -469,15 +601,14 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     if (group[i] <= 0) {
       for (int k = 0; k < 3; ++k) if (!std::isnan(internal[3*i+k])) throw std::runtime_error("Internal coordinates outside internal group");
     } else {
-      bool none = true;
-      for (int k = 0; k < 3; ++k) none &= std::isnan(internal[3*i+k]);
+      const bool saved = savedGroups.count(group[i]);
       const double xyz[] = {atoms.x[i], atoms.y[i], atoms.z[i]};
       for (int k = 0; k < 3; ++k) {
-        coordinates[3*i+k] = none ? xyz[k] : internal[3*i+k];
+        coordinates[3*i+k] = saved ? internal[3*i+k] : xyz[k];
         if (!std::isfinite(coordinates[3*i+k])) throw std::runtime_error("Incomplete internal coordinate targets");
       }
     }
-    if (group[i] >= 0) frames[atoms.chainId[i]].insert(group[i]);
+    if (group[i] >= 0 && atomResidue[i] >= 0) frames[atoms.chainId[i]].insert(group[i]);
   }
   for (const auto& [chain, groups] : frames) if (groups.size() > 1)
     throw std::runtime_error("Chain " + chain + " has multiple independent coordinate frames");
@@ -566,6 +697,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
           const size_t row = sites.begin()->second.size() - 1;
           auto set = [&](const std::string& key, const std::string& v) { sites[key].resize(row+1, "?"); sites[key][row] = v; };
           set("label_seq_id", std::to_string(p+1)); set("auth_seq_id", std::to_string(p+1)); set("label_entity_id", "1");
+          if (sites.count("auth_atom_id")) set("auth_atom_id", name);  // the template reader prefers the author name
           set("occupancy", "1"); set("B_iso_or_equiv", "0");
           for (int k = 0; k < 3; ++k) set(std::string("Cartn_") + "xyz"[k], dump(number(coordinates[3*atom+k])));
           selected = true;
@@ -600,7 +732,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   if (block.count("template_hits_by_chain_id"))
     throw std::runtime_error("Native resident API needs resolved external templates in folding_input; template-hit search files are not supported yet");
   auto& job = out.job;
-  field(job, "name") = value(path.stem().string()); field(job, "dialect") = value("alphafold3"); field(job, "version") = number(4);
+  field(job, "name") = value(pathStem(path)); field(job, "dialect") = value("alphafold3"); field(job, "version") = number(4);
   field(job, "sequences") = sequences;
   field(job, "modelSeeds") = array(); field(job, "modelSeeds").a.push_back(number(0));
   field(job, "residueNumbering") = numbering; field(job, "modelResidueNumbering") = modelNumbers;
@@ -631,14 +763,36 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
   const auto name = string(job.get("name"), "name");
   if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\\r\n") != std::string::npos)
     throw std::runtime_error("Job name must be a nonempty filename without path separators");
-  if (!args.option("seed").empty()) {
-    Json seed = number(jsNumberOf(args.option("seed")));
-    integer(seed, "seed"); field(job, "modelSeeds") = array(); field(job, "modelSeeds").a.push_back(seed);
+  const std::string family = args.option("family", "alphafold3");
+  const bool multiSeedOk = !af2(family) && !ef2(family) && family != "bioemu2";
+  if (!args.option("seed").empty() && !args.option("seeds").empty())
+    throw std::runtime_error("Pass either --seed or --seeds, not both");
+  if (!args.option("seeds").empty()) {
+    if (!multiSeedOk) throw std::runtime_error("Give one seed per native fold");
+    Json list = array();
+    const std::string raw = args.option("seeds");
+    size_t pos = 0;
+    while (true) {
+      size_t comma = raw.find(',', pos);
+      std::string part = raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+      list.a.push_back(number(parseSeedToken(part, "seeds")));
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    field(job, "modelSeeds") = list;
+  } else if (!args.option("seed").empty()) {
+    field(job, "modelSeeds") = array();
+    field(job, "modelSeeds").a.push_back(number(parseSeedToken(args.option("seed"), "seed")));
   }
   auto* seeds = job.get("modelSeeds");
-  if (!seeds || !seeds->isArray() || seeds->a.size() != 1) throw std::runtime_error("Give one seed per native fold");
-  integer(seeds->a[0], "model seed");
-  resolveJson(job, source, args.option("family", "alphafold3"), !result.source.empty(), args.option("max-template-date"));
+  if (!seeds || !seeds->isArray() || seeds->a.empty() || (!multiSeedOk && seeds->a.size() != 1))
+    throw std::runtime_error("Give one seed per native fold");
+  std::set<int> seenSeeds;
+  for (const auto& s : seeds->a) {
+    int v = integer(s, "model seed", 0);
+    if (!seenSeeds.insert(v).second) throw std::runtime_error("Duplicate model seed: " + std::to_string(v));
+  }
+  resolveJson(job, source, family, !result.source.empty(), args.option("max-template-date"));
   expandCrosslinks(job);
   // A public prepared_input.cif can live elsewhere than its source. Resolve
   // external controls before publishing it, without duplicating the generated

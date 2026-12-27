@@ -48,6 +48,11 @@ struct Shapes {
     for (long long d : it->second) s *= d;
     return s;
   }
+  // a matrix with two rows (or, for OpenDDE's role embedding, two columns) appended from a second record: the DNA
+  // unknown's, which a 449-wide target_feat reads (withDnRows). Its shape here is the joined one; `whole` writes it
+  // as two views into one tensor.
+  struct Appended { std::string dn; long long rows, cols; bool columns; };
+  std::map<std::string, Appended> appended;
 };
 
 // the lines, in the walk's order
@@ -58,7 +63,20 @@ struct Walk {
   void num(const std::string& p, double v) { lines.push_back("m " + p + " " + jsNumber(v)); }
   void flag(const std::string& p, bool v) { lines.push_back("m " + p + (v ? " 1" : " 0")); }
   void whole(const std::string& p, const std::string& src) {        // store.tensor(src)
+    auto joined = S.appended.find(src);
+    if (joined != S.appended.end()) { appendedWhole(p, src, joined->second); return; }
     lines.push_back("b " + p + " " + src + " 0 " + std::to_string(S.size(src)));
+  }
+  // [rows, cols] and the appended record ([2, cols] under the rows, or [rows, 2] beside the columns), as two `p v`
+  // views of one tensor
+  void appendedWhole(const std::string& p, const std::string& src, const Shapes::Appended& a) {
+    const long long R = a.rows, C = a.cols, n = a.columns ? R * (C + 2) : (R + 2) * C;
+    auto view = [&](long long r, long long c, long long dst, long long dstRow, const std::string& from, long long fromRow) {
+      lines.push_back("p " + p + " " + std::to_string(n) + " v 2 " + std::to_string(r) + " " + std::to_string(c) + " " + std::to_string(dst)
+                      + " " + std::to_string(dstRow) + " 1 " + from + " 0 " + std::to_string(fromRow) + " 1");
+    };
+    if (a.columns) { view(R, C, 0, C + 2, src, C); view(R, 2, C, C + 2, a.dn, 2); }
+    else { view(R, C, 0, C, src, C); view(2, C, R * C, C, a.dn, C); }
   }
   void stacked(const std::string& p, const std::string& src, long long index, int dims = 1) {   // stacked(store, src, index)
     const auto& shape = S.dims(src);
@@ -128,6 +146,11 @@ inline void pairTrack(Walk& w, const std::string& p, const std::string& root, lo
     at(t + "centerNormOffset", s + "center_norm/offset");
     at(t + "outputProjection", s + "output_projection/weights");
     at(t + "gatingLinear", s + "gating_linear/weights");
+    // helixfold3 (colabfold-jax TRIMUL_BIAS): every projection of its triangle multiplications carries a bias
+    if (w.S.has(root + "/" + s + "projection/bias")) {
+      at(t + "projectionBias", s + "projection/bias"); at(t + "gateBias", s + "gate/bias");
+      at(t + "outputProjectionBias", s + "output_projection/bias"); at(t + "gatingLinearBias", s + "gating_linear/bias");
+    }
   }
   // (a PairMixer block has no triangle attention: no pairAttention weights, and the block runs without it)
   const bool attention = w.S.has(root + "/pair_attention1/q_projection/weights");
@@ -186,6 +209,8 @@ inline void embedderWeights(Walk& w, const std::string& p) {
   // and contact constraints read through it as a table (constraints.h chai1RestraintTable)
   w.wholeIfPresent(p + ".chaiRestraintTrunk", EVO + "/chai1_restraint_trunk/weights");
   w.wholeIfPresent(p + ".boltz2DnMsa", EVO + "/boltz2_dn_msa");     // boltz2's DN row (af3-any-model's converter)
+  // ...and helixfold3's, the same row by another name (colabfold-jax HF3_DN_CLASS: added where a DNA column reads 30)
+  w.wholeIfPresent(p + ".boltz2DnMsa", EVO + "/hf3_dn_msa");
   if (w.S.has(EVO + "/token_bonds_type_embed/weights")) {
     T(".tokenBondsTypeEmbed", "token_bonds_type_embed/weights");
     T(".contactEncodingUnspecified", "contact_encoding_unspecified");
@@ -292,6 +317,64 @@ inline void pairformerBlockWeights(Walk& w, const std::string& p, long long inde
   at(t + "inputLayerNormScale", "single_transition/input_layer_norm/scale");
   at(t + "inputLayerNormOffset", "single_transition/input_layer_norm/offset");
   at(t + "transition1", "single_transition/transition1/weights"); at(t + "transition2", "single_transition/transition2/weights");
+}
+
+// Boltz-2's affinity head: two ensembles of a pair-only pairformer stack, each block's tensors stacked along the
+// leading axis of its own layer-stack root - colabfold-jax's converters/boltz2.py map_affinity, from boltz2_aff.ckpt
+// (`convert --model boltz2 --affinity-checkpoint`). Its pair blocks keep the trunk's incoming a/b order, so they run
+// on the trunk's own pair kernels.
+const std::string AFFINITY_STACK1 = "diffuser/affinity/__layer_stack_no_per_layer/affinity_pairformer";
+const std::string AFFINITY_STACK2 = "diffuser/affinity2/__layer_stack_no_per_layer/affinity_pairformer";
+
+inline bool hasAffinity(const Shapes& S) {
+  return S.has(AFFINITY_STACK1 + "/triangle_multiplication_outgoing/projection/weights");
+}
+
+// one ensemble: the stack (pairTrack per block: tri-mul out/in, the two triangle attentions, the pair
+// transition), the conditioner it opens with, and the readout it ends on
+inline void affinityModuleWeights(Walk& w, const std::string& p, const std::string& scope, const std::string& stack) {
+  auto M = [&](const std::string& path, const std::string& leaf) { w.whole(p + path, scope + "/" + leaf); };
+  const auto& ln = w.S.dims(stack + "/triangle_multiplication_outgoing/left_norm_input/scale");
+  const auto& in1 = w.S.dims(scope + "/s_to_z_prod_in1/weights");
+  long long blocks = ln[0];
+  w.num(p + ".pairChannels", ln[1]);
+  if (in1[1] != ln[1]) throw std::runtime_error(p + ": s_to_z must project single onto the pair width");
+  w.num(p + ".singleChannels", in1[0]);
+  w.num(p + ".blocks", blocks);
+  for (long long i = 0; i < blocks; ++i) pairTrack(w, p + ".pf." + std::to_string(i), stack, i);
+  M(".boundaries", "boundaries");                       // 63 learned-free bin edges, 2..22 A, equidistant
+  M(".distBinEmbed", "dist_bin_pairwise_embed/weights");
+  M(".sToZIn1", "s_to_z_prod_in1/weights");
+  M(".sToZIn2", "s_to_z_prod_in2/weights");
+  M(".zLinear", "z_linear/weights");
+  M(".zNormScale", "z_norm/scale");
+  M(".zNormOffset", "z_norm/offset");
+  M(".condNormScale", "pairwise_conditioner/init_norm/scale");       // over cat[z, distogram]: 256 wide
+  M(".condNormOffset", "pairwise_conditioner/init_norm/offset");
+  M(".condProj", "pairwise_conditioner/init_proj/weights");           // 256 -> 128, no bias
+  for (int t = 0; t < 2; ++t) {                                       // transition()'s own names, residual included
+    std::string t1 = std::to_string(t), q = ".cond" + t1;
+    M(q + ".inputLayerNormScale", "pairwise_conditioner/transitions." + t1 + "/input_layer_norm/scale");
+    M(q + ".inputLayerNormOffset", "pairwise_conditioner/transitions." + t1 + "/input_layer_norm/offset");
+    M(q + ".transition1", "pairwise_conditioner/transitions." + t1 + "/transition1/weights");
+    M(q + ".transition2", "pairwise_conditioner/transitions." + t1 + "/transition2/weights");
+  }
+  const std::string h = "affinity_heads/";
+  M(".outMlp0", h + "out_mlp0/weights");  M(".outMlp0Bias", h + "out_mlp0/bias");
+  M(".outMlp1", h + "out_mlp2/weights");  M(".outMlp1Bias", h + "out_mlp2/bias");
+  const int layers[3] = { 0, 2, 4 };
+  for (int k = 0; k < 3; ++k) {
+    std::string n = std::to_string(layers[k]), v = ".predValue" + std::to_string(k), s = ".predScore" + std::to_string(k);
+    M(v, h + "pred_value_" + n + "/weights");  M(v + "Bias", h + "pred_value_" + n + "/bias");
+    M(s, h + "pred_score_" + n + "/weights");  M(s + "Bias", h + "pred_score_" + n + "/bias");
+  }
+  M(".logitsBinary", h + "logits_binary/weights");
+  M(".logitsBinaryBias", h + "logits_binary/bias");
+}
+
+inline void affinityWeights(Walk& w, const std::string& p) {
+  affinityModuleWeights(w, p + ".m1", "diffuser/affinity/affinity_module1", AFFINITY_STACK1);
+  affinityModuleWeights(w, p + ".m2", "diffuser/affinity2/affinity_module2", AFFINITY_STACK2);
 }
 
 inline void distogramWeights(Walk& w, const std::string& p, const Dialect& d) {
@@ -651,10 +734,13 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   w.num(e + ".trunkSingleChannels", w.S.dims(HEAD + "/diffusion_lnorm_trunk_single_cond/scale")[0]);
   w.num(e + ".trunkPairChannels", w.S.dims(HEAD + "/diffusion_embed_trunk_pair_cond/weights")[0]);
   auto TE = [&](const std::string& path, const std::string& name) { w.whole(e + path, HEAD + "/" + name); };
-  TE(".singleToPairCondRow", "diffusion_single_to_pair_cond_row_1/weights");
-  TE(".singleToPairCondCol", "diffusion_single_to_pair_cond_col_1/weights");
+  // (AlphaFold 3's blob carries a `_1` copy of these four, which is what its graph binds - colabfold-jax
+  // ATOM_PAIR_COND_SPLIT; a blob without one binds the unsuffixed name)
+  auto one = [&](const std::string& name) { return w.S.has(HEAD + "/" + name + "_1/weights") ? name + "_1/weights" : name + "/weights"; };
+  TE(".singleToPairCondRow", one("diffusion_single_to_pair_cond_row"));
+  TE(".singleToPairCondCol", one("diffusion_single_to_pair_cond_col"));
   if (!chai) {
-    TE(".embedPairOffsets", "diffusion_embed_pair_offsets_1/weights"); TE(".embedPairDistances", "diffusion_embed_pair_distances_1/weights");
+    TE(".embedPairOffsets", one("diffusion_embed_pair_offsets")); TE(".embedPairDistances", one("diffusion_embed_pair_distances"));
     TE(".embedPairOffsetsValid", "diffusion_embed_pair_offsets_valid/weights");
   } else {
     TE(".embedAtomPairFeat", "diffusion_embed_atom_pair_feat/weights"); TE(".embedAtomPairFeatBias", "diffusion_embed_atom_pair_feat/bias");
@@ -694,6 +780,80 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   for (int b = 0; b < 3; ++b) atomBlockWith(w, c + ".blocks." + std::to_string(b), decStack, b, d);
 }
 
+// HelixFold3's confidence head (colabfold-jax confidence_head._helixfold3_embed): an atom encoder of its own over the
+// predicted structure (`confidence_*`, the diffusion encoder's shape, its trunk terms the RAW trunk single and pair),
+// LN([token act | target_feat]) into the pair through two biased projections, a 45-bin CENTRE-atom distogram, the
+// pairformer, biased PDE/PAE heads, and pLDDT and resolved PER ATOM off an atom decoder of its own
+inline void hf3ConfidenceWeights(Walk& w, const std::string& p, const Dialect& d) {
+  auto T = [&](const std::string& path, const std::string& name) { w.whole(p + path, CONFIDENCE + "/" + name); };
+  const auto& tf = w.S.dims(CONFIDENCE + "/left_target_feat_project/weights");
+  const long long C = tf[1], Cs = w.S.dims(CONFIDENCE + "/hf3_single_ln/scale")[0];
+  long long stackBlocks = w.S.dims(CONFIDENCE_STACK + "/single_attention_q_projection/bias")[0];
+  w.num(p + ".pairChannels", C); w.num(p + ".singleChannels", Cs); w.num(p + ".targetFeatWidth", tf[0] - Cs);
+  w.flag(p + ".hf3", true);
+  w.num(p + ".maxErrorBin", 32);      // PAE / PDE bin edges linspace(0, 32, 63) (colabfold-jax HELIXFOLD3_SETTINGS)
+  for (long long i = 0; i < stackBlocks; ++i) pairformerBlockWeights(w, p + ".blocks." + std::to_string(i), i, CONFIDENCE_STACK);
+  for (auto& [path, name] : std::vector<std::pair<std::string, std::string>>{
+         {"hf3SingleNormScale", "hf3_single_norm/scale"}, {"hf3SingleNormOffset", "hf3_single_norm/offset"},
+         {"leftTargetFeatProject", "left_target_feat_project/weights"}, {"leftTargetFeatProjectBias", "left_target_feat_project/bias"},
+         {"rightTargetFeatProject", "right_target_feat_project/weights"}, {"rightTargetFeatProjectBias", "right_target_feat_project/bias"},
+         {"distogramFeatProject", "distogram_feat_project/weights"}, {"distogramFeatProjectBias", "distogram_feat_project/bias"},
+         {"logitsLnScale", "logits_ln/scale"}, {"logitsLnOffset", "logits_ln/offset"},
+         {"paeLogitsLnScale", "pae_logits_ln/scale"}, {"paeLogitsLnOffset", "pae_logits_ln/offset"},
+         {"leftHalfDistanceLogits", "left_half_distance_logits/weights"}, {"leftHalfDistanceLogitsBias", "left_half_distance_logits/bias"},
+         {"paeLogits", "pae_logits/weights"}, {"paeLogitsBias", "pae_logits/bias"},
+         {"hf3SingleLnScale", "hf3_single_ln/scale"}, {"hf3SingleLnOffset", "hf3_single_ln/offset"},
+         {"hf3PlddtLogits", "hf3_plddt_logits/weights"}, {"hf3PlddtLogitsBias", "hf3_plddt_logits/bias"},
+         {"hf3ResolvedLogits", "hf3_resolved_logits/weights"}, {"hf3ResolvedLogitsBias", "hf3_resolved_logits/bias"}})
+    T("." + path, name);
+  // the encoder (the diffusion encoder's names, `confidence_` for `diffusion_`; its per-token width the trunk single's)
+  const std::string R = CONFIDENCE + "/confidence_";
+  std::string e = p + ".encoder";
+  w.num(e + ".channels", 128); w.num(e + ".pairChannels", 16); w.num(e + ".heads", 4); w.num(e + ".dimension", 32);
+  w.num(e + ".perTokenChannels", w.S.dims(R + "project_atom_features_for_aggr/weights")[1]);
+  w.num(e + ".trunkSingleChannels", w.S.dims(R + "lnorm_trunk_single_cond/scale")[0]);
+  w.num(e + ".trunkPairChannels", w.S.dims(R + "embed_trunk_pair_cond/weights")[0]);
+  auto TE = [&](const std::string& path, const std::string& name) { w.whole(e + path, R + name); };
+  TE(".singleToPairCondRow", "single_to_pair_cond_row/weights"); TE(".singleToPairCondCol", "single_to_pair_cond_col/weights");
+  TE(".embedPairOffsets", "embed_pair_offsets/weights"); TE(".embedPairDistances", "embed_pair_distances/weights");
+  TE(".embedPairOffsetsValid", "embed_pair_offsets_valid/weights");
+  TE(".pairMlp1", "pair_mlp_1/weights"); TE(".pairMlp2", "pair_mlp_2/weights"); TE(".pairMlp3", "pair_mlp_3/weights");
+  TE(".lnormTrunkSingleCondScale", "lnorm_trunk_single_cond/scale");
+  w.wholeIfPresent(e + ".lnormTrunkSingleCondOffset", R + "lnorm_trunk_single_cond/offset");
+  TE(".embedTrunkSingleCond", "embed_trunk_single_cond/weights");
+  TE(".lnormTrunkPairCondScale", "lnorm_trunk_pair_cond/scale");
+  w.wholeIfPresent(e + ".lnormTrunkPairCondOffset", R + "lnorm_trunk_pair_cond/offset");
+  TE(".embedTrunkPairCond", "embed_trunk_pair_cond/weights");
+  TE(".atomPositionsToFeatures", "atom_positions_to_features/weights");
+  TE(".projectAtomFeaturesForAggr", "project_atom_features_for_aggr/weights");
+  const std::string encRoot = CONFIDENCE + "/confidence_atom_transformer_encoder", decRoot = CONFIDENCE + "/confidence_atom_transformer_decoder";
+  PairNorm enc = atomPairNorm(w, encRoot, false), dec = atomPairNorm(w, decRoot, false);
+  pairNormScale0(w, e + ".pairInputLayerNormScale", enc); pairNormProjection(w, e + ".pairLogitsProjection", enc);
+  pairNormScales(w, e + ".pairInputLayerNormScales", enc); pairNormProjections(w, e + ".pairLogitsProjections", enc);
+  w.flag(e + ".pairNormPerBlock", false);
+  for (int b = 0; b < 3; ++b)
+    atomBlockWith(w, e + ".blocks." + std::to_string(b), encRoot + "/__layer_stack_with_per_layer/confidence_atom_transformer_encoder", b, d);
+  std::string r = p + ".reference";
+  w.num(r + ".channels", 128);
+  for (auto& [path, name] : std::vector<std::pair<std::string, std::string>>{
+         {"embedRefPos", "embed_ref_pos/weights"}, {"embedRefMask", "embed_ref_mask/weights"},
+         {"embedRefElement", "embed_ref_element/weights"}, {"embedRefCharge", "embed_ref_charge/weights"},
+         {"embedRefAtomName", "embed_ref_atom_name/weights"}})
+    w.whole(r + "." + path, R + name);
+  constantAtomBias(w, r + ".embedAtomFeaturesBias", R + "embed_atom_features_bias", R + "conformer_embedding_bias");
+  std::string c = p + ".decoder";
+  w.num(c + ".channels", 128); w.num(c + ".pairChannels", 16); w.num(c + ".heads", 4); w.num(c + ".dimension", 32);
+  w.num(c + ".perTokenChannels", Cs);
+  pairNormScale0(w, c + ".pairInputLayerNormScale", dec); pairNormProjection(w, c + ".pairLogitsProjection", dec);
+  pairNormScales(w, c + ".pairInputLayerNormScales", dec); pairNormProjections(w, c + ".pairLogitsProjections", dec);
+  w.flag(c + ".pairNormPerBlock", false);
+  w.whole(c + ".projectTokenFeaturesForBroadcast", R + "project_token_features_for_broadcast/weights");
+  w.whole(c + ".atomFeaturesLayerNormScale", R + "atom_features_layer_norm/scale");
+  w.wholeIfPresent(c + ".atomFeaturesLayerNormOffset", R + "atom_features_layer_norm/offset");
+  for (int b = 0; b < 3; ++b)
+    atomBlockWith(w, c + ".blocks." + std::to_string(b), decRoot + "/__layer_stack_with_per_layer/confidence_atom_transformer_decoder", b, d);
+}
+
 inline void targetFeatureWeights(Walk& w, const std::string& p, const Dialect& d) {
   const std::string root = "diffuser/evoformer_conditioning", encoder = root + "_atom_transformer_encoder";
   if (!d.defined("perBlockAtomPairLayerNorm"))
@@ -711,9 +871,10 @@ inline void targetFeatureWeights(Walk& w, const std::string& p, const Dialect& d
   std::string e = p + ".encoder";
   w.num(e + ".channels", 128); w.num(e + ".pairChannels", 16); w.num(e + ".heads", 4); w.num(e + ".dimension", 32);
   w.num(e + ".perTokenChannels", 384);
-  W(".encoder.singleToPairCondRow", "single_to_pair_cond_row_1"); W(".encoder.singleToPairCondCol", "single_to_pair_cond_col_1");
+  auto one = [&](const std::string& leaf) { return w.S.has(root + "_" + leaf + "_1/weights") ? leaf + "_1" : leaf; };   // (as diffusionWeights)
+  W(".encoder.singleToPairCondRow", one("single_to_pair_cond_row")); W(".encoder.singleToPairCondCol", one("single_to_pair_cond_col"));
   if (!chai) {
-    W(".encoder.embedPairOffsets", "embed_pair_offsets_1"); W(".encoder.embedPairDistances", "embed_pair_distances_1");
+    W(".encoder.embedPairOffsets", one("embed_pair_offsets")); W(".encoder.embedPairDistances", one("embed_pair_distances"));
     W(".encoder.embedPairOffsetsValid", "embed_pair_offsets_valid");
   } else {
     W(".encoder.embedAtomPairFeat", "embed_atom_pair_feat"); w.whole(e + ".embedAtomPairFeatBias", root + "_embed_atom_pair_feat/bias");
@@ -758,10 +919,60 @@ inline void atomReference(Walk& w, const std::string& p) {
   constantAtomBias(w, p + ".embedAtomFeaturesBias", HEAD + "/diffusion_embed_atom_features_bias", HEAD + "/diffusion_conformer_embedding_bias");
 }
 
+// 🔴 THE DNA UNKNOWN'S TWO ROWS (targetDnClass: Protenix-2, Mol-1, both OpenDDE releases). AF3 shares one unknown
+// class (30) between RNA and DNA; these checkpoints keep a DNA unknown (DN) apart, so their target_feat is 449 wide:
+// on a DNA token the class-30 restype and profile entries move to columns 447 and 448 (af3/atom.cuh targetFeatK,
+// af3-any-model's model.hf3_dn_columns). af3-any-model's converters keep each target_feat projection's 447 rows as
+// `weights` and the two DN rows beside them as `protenix_dn` / `opendde_dn` ([2, out]; OpenDDE's role embedding
+// [roles, 2]), and its params.py joins them at load - as this does, so every width read off these shapes is 449.
+// A blob from before those records cannot fold these families as the checkpoint was trained: refused, never
+// stood in for (params.py _restore_protenix_dn_rows, _restore_opendde_dn_rows).
+inline Shapes withDnRows(const Shapes& in, const Dialect& d, const std::string& family) {
+  if (!d.is("targetDnClass")) return in;
+  const bool dde = d.is("structuralTokens");
+  const std::string record = dde ? "opendde_dn" : "protenix_dn";
+  std::vector<std::string> rows = dde
+      ? std::vector<std::string>{EVO + "/single_activations", EVO + "/extra_msa_target_feat", CONFIDENCE + "/linear_no_bias_s1",
+                                 CONFIDENCE + "/linear_no_bias_s2"}
+      : std::vector<std::string>{EVO + "/single_activations", EVO + "/left_single", EVO + "/right_single", EVO + "/extra_msa_target_feat",
+                                 CONFIDENCE + "/~_embed_features/left_target_feat_project",
+                                 CONFIDENCE + "/~_embed_features/right_target_feat_project"};
+  std::vector<std::string> scopes = rows;
+  if (dde) scopes.push_back(STRUCTURAL_EXPANDER);
+  int present = 0;
+  for (auto& scope : scopes) present += in.has(scope + "/" + record);
+  // (helixfold3's converter writes its projections 449 rows wide already: nothing to join)
+  // (its confidence head reads target_feat through projections of its own - confidenceWeights' hf3 branch)
+  int wideRows = 0, rowsHeld = 0;
+  for (auto& scope : rows)
+    if (in.has(scope + "/weights")) { ++rowsHeld; wideRows += in.dims(scope + "/weights")[0] == 449; }
+  const bool wide = rowsHeld >= 4 && wideRows == rowsHeld;
+  if (present == 0 && wide) return in;
+  if (present == 0)
+    throw std::runtime_error(family + " reads a 449-wide target_feat and this blob has no DNA-unknown rows (" + record
+                             + "): it predates them. Fetch the current " + family + " blob from af3-any-model");
+  if (present != (int)scopes.size())
+    throw std::runtime_error("this " + family + " blob has DNA-unknown rows (" + record + ") for " + std::to_string(present) + " of its "
+                             + std::to_string(scopes.size()) + " target_feat projections: an incomplete conversion");
+  Shapes out = in;
+  auto join = [&](const std::string& matrix, const std::string& dn, bool columns) {
+    const auto& m = in.dims(matrix); const auto& x = in.dims(dn);
+    const bool ok = m.size() == 2 && m[columns ? 1 : 0] == 447 && x.size() == 2
+                    && (columns ? x[0] == m[0] && x[1] == 2 : x[0] == 2 && x[1] == m[1]);
+    if (!ok) throw std::runtime_error(matrix + " and its " + record + " rows have shapes a 447-wide target_feat projection does not");
+    out.shape[matrix] = columns ? std::vector<long long>{m[0], 449} : std::vector<long long>{449, m[1]};
+    out.appended[matrix] = {dn, m[0], m[1], columns};
+  };
+  for (auto& scope : rows) join(scope + "/weights", scope + "/" + record, false);
+  if (dde) join(STRUCTURAL_EXPANDER + "/single_input_role_embedding", STRUCTURAL_EXPANDER + "/" + record, true);
+  return out;
+}
+
 // every weight line of one family's bundle, in af3/export-model.mjs's order
-inline std::vector<std::string> af3WeightLines(const std::string& family, const Shapes& shapes) {
+inline std::vector<std::string> af3WeightLines(const std::string& family, const Shapes& blobShapes) {
   Dialect d = dialectNamed(family);
   std::string canonical = d.t->name;
+  const Shapes shapes = withDnRows(blobShapes, d, family);
   Walk w(shapes);
   bool dialectWritten = false;
   trunkWeights(w, d, dialectWritten);
@@ -770,9 +981,14 @@ inline std::vector<std::string> af3WeightLines(const std::string& family, const 
     structuralExpanderWeights(w, "expander");
     for (int i = 0; i < 4; ++i) pairformerBlockWeights(w, "refiner.blocks." + std::to_string(i), i, STRUCTURAL_REFINER);
     openddeConfidenceWeights(w, "ddeConfidence");
+  } else if (shapes.has(CONFIDENCE + "/hf3_plddt_logits/weights")) {
+    hf3ConfidenceWeights(w, "confidence", d);
   } else {
     confidenceWeights(w, "confidence");
   }
+  // (boltz2's affinity head is optional: a bundle built without it folds exactly as before, and --affinity says so)
+  if (family == "boltz2" && hasAffinity(shapes)) affinityWeights(w, "affinity");
+  else w.flag("affinity.absent", true);
   targetFeatureWeights(w, "targetFeat", d);
   atomReference(w, "atomReference");
   return w.lines;

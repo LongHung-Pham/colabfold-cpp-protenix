@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -27,14 +28,13 @@ inline bool isCompressed(const std::string& bytes) {
          (unsigned char)bytes[2] == 0x2f && (unsigned char)bytes[3] == 0xfd;
 }
 
-/**
- * The whole stream, decompressed into a string.
- *
- * 🔴 STREAMING RATHER THAN `ZSTD_getFrameContentSize`, because a frame need not declare its
- * size - a stream written without one reports UNKNOWN and a reader that trusted the field would
- * allocate nothing and silently return an empty structure.
- */
-inline std::string decompress(const std::string& in, const char* what = "input") {
+struct Api {
+  void* (*create)(); size_t (*init)(void*); size_t (*step)(void*, Out*, In*); unsigned (*isError)(size_t);
+  const char* (*errName)(size_t); size_t (*release)(void*);
+};
+// libzstd's streaming entry points, found once (`what` names the input in the refusal when none is found)
+inline Api loadApi(const char* what) {
+  Api a{};
   // 🔴 THE PROCESS ITSELF FIRST, THEN THE SYSTEM, AND BOTH PLATFORMS' NAMES. macOS ships no libzstd at all and
   // has no `.so` even where one is installed, so `libzstd.so.1` alone made every compressed structure
   // unreadable on a Mac - which is a refusal in the middle of a job rather than at its build. A port that
@@ -56,32 +56,109 @@ inline std::string decompress(const std::string& in, const char* what = "input")
     if (!f) { fprintf(stderr, "libzstd has no %s\n", n); exit(1); }
     return f;
   };
-  auto create = (void* (*)())sym("ZSTD_createDStream");
-  auto init = (size_t(*)(void*))sym("ZSTD_initDStream");
-  auto step = (size_t(*)(void*, Out*, In*))sym("ZSTD_decompressStream");
-  auto isError = (unsigned (*)(size_t))sym("ZSTD_isError");
-  auto errName = (const char* (*)(size_t))sym("ZSTD_getErrorName");
-  auto release = (size_t(*)(void*))sym("ZSTD_freeDStream");
+  a.init = (size_t(*)(void*))sym("ZSTD_initDStream");
+  a.step = (size_t(*)(void*, Out*, In*))sym("ZSTD_decompressStream");
+  a.isError = (unsigned (*)(size_t))sym("ZSTD_isError");
+  a.errName = (const char* (*)(size_t))sym("ZSTD_getErrorName");
+  a.release = (size_t(*)(void*))sym("ZSTD_freeDStream");
+  a.create = (void* (*)())sym("ZSTD_createDStream");
+  return a;
+}
+// (built once, under C++'s guarantee for a function-local static: two threads decompressing at once - cf-ef2 --batch's
+// featuriser and its reporter - never see a half-filled table)
+inline const Api& api(const char* what) {
+  static const Api a = loadApi(what);
+  return a;
+}
+
+/**
+ * The whole stream, decompressed into a string.
+ *
+ * 🔴 STREAMING RATHER THAN `ZSTD_getFrameContentSize`, because a frame need not declare its
+ * size - a stream written without one reports UNKNOWN and a reader that trusted the field would
+ * allocate nothing and silently return an empty structure.
+ */
+inline std::string decompress(const std::string& in, const char* what = "input") {
+  const Api& z = api(what);
+  auto create = z.create; auto init = z.init; auto step = z.step; auto isError = z.isError; auto errName = z.errName;
+  auto release = z.release;
 
   void* ds = create();
   init(ds);
   std::string out;
   std::vector<char> buf(1 << 20);
   In zi{in.data(), in.size(), 0};
+  size_t lastRc = 0;
   while (zi.pos < zi.size) {
+    const size_t before = zi.pos;
     Out zo{buf.data(), buf.size(), 0};
-    const size_t rc = step(ds, &zo, &zi);
-    if (isError(rc)) {
-      fprintf(stderr, "%s: zstd: %s\n", what, errName(rc));
+    lastRc = step(ds, &zo, &zi);
+    if (isError(lastRc)) {
+      fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
       exit(1);
     }
     out.append(buf.data(), zo.pos);
-    // A frame that consumed nothing and produced nothing cannot make progress; without this a
-    // truncated stream spins rather than saying so.
-    if (zo.pos == 0 && rc == 0) break;
+    // Stop only when neither input nor output moved; an empty frame advances zi.pos with zo.pos == 0.
+    if (zi.pos == before && zo.pos == 0) break;
+  }
+  // Drain buffered output only while the last frame has not finished (an extra empty-input call after
+  // rc == 0 asks for the next frame header and returns non-zero).
+  for (In none{nullptr, 0, 0}; lastRc != 0;) {
+    Out zo{buf.data(), buf.size(), 0};
+    lastRc = step(ds, &zo, &none);
+    if (isError(lastRc)) {
+      fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
+      exit(1);
+    }
+    out.append(buf.data(), zo.pos);
+    if (zo.pos == 0) break;
   }
   release(ds);
+  if (lastRc != 0 || zi.pos < zi.size) {
+    fprintf(stderr, "%s: zstd: truncated stream\n", what);
+    exit(1);
+  }
   return out;
+}
+
+/**
+ * A zstd file decompressed a piece at a time into `sink(bytes, n)`, which returns false to stop early: a reader that
+ * wants a few records of a large blob never holds the rest.
+ */
+inline void decompressFile(const std::string& path, const std::function<bool(const char*, size_t)>& sink) {
+  const Api& z = api(path.c_str());
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) { fprintf(stderr, "no %s\n", path.c_str()); exit(1); }
+  void* ds = z.create();
+  z.init(ds);
+  std::vector<char> in(1 << 20), out(1 << 20);
+  bool more = true, stalled = false;
+  size_t got, lastRc = 0;
+  while (more && !stalled && (got = fread(in.data(), 1, in.size(), f)) > 0) {
+    In zi{in.data(), got, 0};
+    while (more && zi.pos < zi.size) {
+      const size_t before = zi.pos;
+      Out zo{out.data(), out.size(), 0};
+      lastRc = z.step(ds, &zo, &zi);
+      if (z.isError(lastRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(lastRc)); exit(1); }
+      if (zo.pos) more = sink(out.data(), zo.pos);
+      if (zi.pos == before && zo.pos == 0) { stalled = true; break; }
+    }
+  }
+  // Drain buffered output only while the last frame has not finished.
+  for (In none{nullptr, 0, 0}; more && !stalled && lastRc != 0;) {
+    Out zo{out.data(), out.size(), 0};
+    lastRc = z.step(ds, &zo, &none);
+    if (z.isError(lastRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(lastRc)); exit(1); }
+    if (zo.pos) more = sink(out.data(), zo.pos);
+    if (zo.pos == 0) break;
+  }
+  z.release(ds);
+  fclose(f);
+  if (more && (lastRc != 0 || stalled)) {
+    fprintf(stderr, "%s: zstd: truncated stream\n", path.c_str());
+    exit(1);
+  }
 }
 
 /** The file's text, decompressed if it is a zstd frame and returned as it is if it is not. */

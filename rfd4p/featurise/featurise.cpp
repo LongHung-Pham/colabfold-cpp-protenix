@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <set>
 #include <string>
@@ -33,6 +34,10 @@
 #include "../../featurise/json.h"
 #include "../../featurise/jsmath.h"
 #include "../../featurise/zstd.h"
+#include "../../featurise/blob.h"
+#include "../../featurise/checkpoint.h"
+#include "../../featurise/weights_dir.h"
+#include "../../featurise/run_flags.h"
 #include "yaml.h"
 #include "contig.h"
 #include "selection.h"
@@ -208,61 +213,27 @@ struct Weights {
   bool has(const string& name) const { return index.count(name) > 0; }
 };
 
-/**
- * The PUBLISHED int8 bundle's float32 tensors, by name.
- *
- * 🔴 EVERY TABLE THIS NEEDS IS float32 IN THAT BUNDLE, which is not luck: only the matrices are
- * coded, and an embedding table is not a matrix anybody would quantise - "quantising a LayerNorm's
- * scale saves a few kilobytes and moves every number downstream of it" (src/bundle.cuh). So the
- * featuriser reads the bundle directly and a whole design needs no float checkpoint, which is the
- * difference between a run anybody can make and one that needs NVIDIA's weight terms accepted.
- */
-inline Weights readBundleWeights(const string& dir, const std::set<string>& wanted) {
+// The same tensors from af3-any-model's rfd4p.<storage>.bin.zst (NVIDIA's state dict, each `a.b.c` scope `a.b`, name
+// `c`): streamed, and left as soon as every one is found. Too small to be coded (converters/quantise.py), they are
+// float32, or float16 in the int8 and fp16 storages; a coded one is refused rather than read as if it were not.
+inline Weights readBlobWeights(const string& dir, const std::set<string>& wanted) {
   Weights w;
-  string text;
-  {
-    FILE* f = fopen((dir + "/manifest.json").c_str(), "rb");
-    if (!f) { fprintf(stderr, "no %s/manifest.json\n", dir.c_str()); exit(1); }
-    char buf[65536];
-    size_t got;
-    while ((got = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, got);
-    fclose(f);
-  }
-  const lf::Json manifest = lf::parseJson(text);
-  const lf::Json* tensors = manifest.get("tensors");
-  if (!tensors || !tensors->isObject()) {
-    fprintf(stderr, "%s/manifest.json has no tensors\n", dir.c_str());
-    exit(1);
-  }
-  size_t at = 0;
-  for (const auto& [name, rec] : tensors->o) {
-    if (!wanted.count(name)) continue;
-    const lf::Json* dtype = rec.get("dtype");
-    if (dtype && dtype->isString() && dtype->s != "float32") {
-      fprintf(stderr, "%s is %s in the bundle; this featuriser reads only its float32 tensors\n",
-              name.c_str(), dtype->s.c_str());
-      exit(1);
-    }
-    size_t elements = 1;
-    const lf::Json* shape = rec.get("shape");
-    if (shape && shape->isArray()) for (const lf::Json& d : shape->a) elements *= (size_t)d.n;
-    const lf::Json* file = rec.get("file");
-    const lf::Json* off = rec.get("byteOffset");
-    FILE* bin = fopen((dir + "/shards/" + (file ? file->s : "")).c_str(), "rb");
-    if (!bin) {
-      fprintf(stderr, "no %s/shards/%s\n", dir.c_str(), file ? file->s.c_str() : "?");
-      exit(1);
-    }
-    w.blob.resize(at + elements);
-    if (fseek(bin, (long)(off ? off->n : 0), SEEK_SET) != 0 ||
-        fread(w.blob.data() + at, 4, elements, bin) != elements) {
-      fprintf(stderr, "%s runs past its shard\n", name.c_str());
-      exit(1);
-    }
-    fclose(bin);
-    w.index["w/" + name] = {at, elements};
-    at += elements;
-  }
+  const string path = lf::checkpointPath(dir);
+  std::set<string> missing = wanted;
+  auto key = [](const lf::BlobRecord& r) { return r.scope + "." + r.name; };
+  lf::forEachBlobRecord(path, [&](const lf::BlobRecord& r) { return missing.count(key(r)) > 0; },
+                        [&](const lf::BlobRecord& r, const string& payload) {
+    if (!missing.count(key(r))) return true;
+    std::vector<float> v;            // (a coded tensor's payload is int8, its scales a record of their own: refused)
+    try { v = lf::blobFloats(r, payload, path); }
+    catch (const std::exception& e) { fprintf(stderr, "%s\n", e.what()); exit(1); }
+    const size_t at = w.blob.size(), elements = v.size();
+    w.blob.insert(w.blob.end(), v.begin(), v.end());
+    w.index["w/" + key(r)] = {at, elements};
+    missing.erase(key(r));
+    return !missing.empty();
+  });
+  if (!missing.empty()) { fprintf(stderr, "%s has no %s\n", path.c_str(), missing.begin()->c_str()); exit(1); }
   return w;
 }
 
@@ -1091,13 +1062,8 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
       }
       for (int t = 0; t < nTokens; ++t) {
         const string& list = partIt->second[tokStarts[t]];
-        size_t at = 0;
-        while (at < list.size()) {
-          const size_t comma = list.find(',', at);
-          const string tok = list.substr(at, comma == string::npos ? string::npos : comma - at);
-          at = comma == string::npos ? list.size() : comma + 1;
-          if (tok.empty()) continue;
-          const auto u = tokenOfSrc.find(atoi(tok.c_str()));
+        for (const int partner : cif::basepairPartners(list)) {
+          const auto u = tokenOfSrc.find(partner);
           if (u == tokenOfSrc.end()) continue;
           b.naSsPair[(size_t)t * nTokens + u->second] = 1;
           b.naSsPairMask[(size_t)t * nTokens + u->second] = 1;
@@ -1415,7 +1381,44 @@ string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
   return out;
 }
 
-int run(int argc, char** argv) {
+// readAnnotations numbers the selected atoms of each input from zero, before contigs and
+// filtering. Shift once per file. Slices of the same file must keep their common numbering.
+inline void remapBasepairSources(vector<atoms::AtomArray>& parts) {
+  int offset = 0;
+  for (auto& part : parts) {
+    const size_t n = part.n();
+    if (n > (size_t)(std::numeric_limits<int>::max() - offset))
+      throw std::runtime_error("Too many atoms for combined basepair indices");
+    auto shift = [&](int index) {
+      if (index == -1) return -1;
+      if (index < 0 || (size_t)index >= n) throw std::runtime_error("Basepair atom index outside input");
+      return index + offset;
+    };
+    auto src = part.ann.ints.find("annotation_src-atom-index_1_atom");
+    auto lists = part.ann.strings.find("condition_basepair-partners_1_atom");
+    if (src != part.ann.ints.end()) {
+      src->second.resize(n, -1);
+      for (int& index : src->second) index = shift(index);
+    }
+    if (lists != part.ann.strings.end()) {
+      lists->second.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        string& list = lists->second[i];
+        if (src == part.ann.ints.end() || src->second[i] < 0) { list.clear(); continue; }
+        string shifted;
+        for (const int index : cif::basepairPartners(list)) {
+          if (!shifted.empty()) shifted += ',';
+          shifted += std::to_string(shift(index));
+        }
+        list = std::move(shifted);
+      }
+    }
+    offset += (int)n;  // Even a file with no basepair columns occupies its full range.
+  }
+}
+
+int run(int argc, char** argv) try {
+  lf::canonicalWeightsArgs(argc, argv);   // (--int8= and --bundle=: --weights='s old names)
   using lf::Json;
   using lf::parseJson;
   using rfd4p::Schedule;
@@ -1444,7 +1447,6 @@ int run(int argc, char** argv) {
       lf::setCcdCacheDir(a.substr(10));
     }
     else if (!a.compare(0, 10, "--weights=")) weightsDir = a.substr(10);
-    else if (!a.compare(0, 7, "--int8=")) int8Dir = a.substr(7);
     else if (!a.compare(0, 11, "--dump-cif=")) dumpCif = a.substr(11);
     else if (!a.compare(0, 8, "--split=")) splitAt = atoi(a.c_str() + 8);
     else if (a == "--realize") realize = true;
@@ -1454,7 +1456,11 @@ int run(int argc, char** argv) {
     else if (!a.compare(0, 9, "--select=")) selectStr = a.substr(9);
     else if (!a.compare(0, 13, "--conditions=")) condJson = a.substr(13);
     else if (!a.compare(0, 9, "--config=")) configPath = a.substr(9);
-    else if (!a.compare(0, 7, "--seed=")) seed = atoi(a.c_str() + 7);
+    else if (!a.compare(0, 7, "--seed=")) {   // (strict: featurise/run_flags.h)
+      uint64_t value = 0;
+      if (!lf::seedFlag(a.c_str() + 7, value, INT32_MAX)) return 1;
+      seed = (int)value;
+    }
     else if (!a.compare(0, 7, "--step=")) step = atoi(a.c_str() + 7);
     else if (!a.compare(0, 9, "--length=")) length = atoi(a.c_str() + 9);
     else if (a == "--generate") generate = true;
@@ -1893,15 +1899,18 @@ int run(int argc, char** argv) {
     return 0;
   }
 
+  // --weights= names af3-any-model's rfd4p/ (read as published) or a float32 export (export_weights.mjs)
+  if (!weightsDir.empty() && !lf::isFloat32ExportOrExit(weightsDir)) { int8Dir = weightsDir; weightsDir.clear(); }
   if (out.empty() || (weightsDir.empty() && int8Dir.empty()) || (specPath.empty() && !length)) {
     fprintf(stderr, "usage: rfd4p-featurise <out dir> --weights=<dir> "
                     "(--spec=<job.json> | --length=N) [--config=<config.json>] [--seed=N] "
                     "[--step=N]\n");
     return 1;
   }
-  // The bundle's own feature lists and widths, from the same config.json the port reads.
+  // The checkpoint's own feature lists and widths, from the same config.json the port reads.
   if (configPath.empty()) {
-    configPath = int8Dir.empty() ? "model-rfd4p-int8/config.json" : int8Dir + "/config.json";
+    if (int8Dir.empty()) { fprintf(stderr, "--weights=<dir> names no config.json: --config=<config.json>\n"); return 1; }
+    configPath = int8Dir + "/config.json";
   }
   string text;
   {
@@ -2270,6 +2279,7 @@ int run(int argc, char** argv) {
           }
         }
         rfd4p::conditions::separateCoordinateGroups(parts);
+        if (annotated) remapBasepairSources(parts);
         src = rfd4p::atoms::concat(parts);
         src.ids = rfd4p::cif::computeIds(src.site, src.bonds);
       }
@@ -2325,8 +2335,7 @@ int run(int argc, char** argv) {
     //
     // 🔴 AND THE CHAIN IS ITS CHARACTERS, NOT AN INDEX. `chainName(i)` spells A..Z then AA..ZZ,
     // which is right for a chain the port NAMED and wrong for one a file did - an input with
-    // chains H and L would come out A and B. Two characters packed into an int covers every id
-    // `chainName` itself can spell.
+    // chains H and L would come out A and B. The writer reads only two bytes from g/outChain.
     {
       const vector<int> starts = rfd4p::atoms::tokenStarts(src);
       vector<int> outResId, outChain;
@@ -2334,8 +2343,11 @@ int run(int argc, char** argv) {
         const int a0 = starts[tk];
         outResId.push_back(src.site.resId[a0]);
         const string& cid = src.site.chainId[a0];
+        if (cid.size() > 2) {
+          rfd4p::fresh::refuse("chain ID '" + cid + "' exceeds the 2-character g/outChain limit");
+        }
         int packed = 0;
-        for (size_t c = 0; c < cid.size() && c < 2; ++c) {
+        for (size_t c = 0; c < cid.size(); ++c) {
           packed |= (int)(unsigned char)cid[c] << (8 * c);
         }
         outChain.push_back(packed);
@@ -2411,7 +2423,7 @@ int run(int argc, char** argv) {
   if (!int8Dir.empty()) {
     std::set<string> bare;
     for (const string& k : wantedWeights) bare.insert(k.substr(2));   // drop the `w/`
-    w = readBundleWeights(int8Dir, bare);
+    w = readBlobWeights(int8Dir, bare);
   } else {
     w = readWeights(weightsDir, wantedWeights);
   }
@@ -2848,6 +2860,9 @@ int run(int argc, char** argv) {
   }
   printf("%s: %d steps, %.1f MB\n", gen.c_str(), steps, g.offset * 4 / 1e6);
   return 0;
+} catch (const std::exception& e) {
+  fprintf(stderr, "%s\n", e.what());
+  return 1;
 }
 
 }  // namespace featurise

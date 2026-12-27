@@ -295,7 +295,7 @@ inline Values sequenceProbabilityAdherence(const Array& a) {
 inline Values unindexedInsertionMapping(const Array& a, const Inputs& in, const Insertion& proposed) {
   std::vector<int> tokens;
   if (in.condIndex) {
-    for (int tk = 0; tk < in.nTokens; ++tk) if (in.condIndex[(size_t)tk * 37 + 1] == 0) tokens.push_back(tk);
+    for (int tk = 0; tk < in.nTokens; ++tk) if (tokenIsUnindexed(in.condIndex, tk)) tokens.push_back(tk);
   }
   if (tokens.empty()) return {{"n_unmapped_tokens", 0.0}, {"n_sequence_mismatches", 0.0}};
   std::set<int> mapped;
@@ -651,7 +651,7 @@ inline Values sequenceSimilarityToInput(const Array& a, const Inputs& in) {
   std::vector<std::string> generated, given;
   for (const int s : residueStarts(a)) if (a.isProtein[s]) generated.push_back(a.resName[s]);
   for (int tk = 0; tk < in.nTokens; ++tk) {
-    if (in.condIndex && in.condIndex[(size_t)tk * 37 + 1] == 0) continue;
+    if (tokenIsUnindexed(in.condIndex, tk)) continue;
     if (!in.tok[(size_t)tk * 3 + 1]) continue;
     given.push_back(unpackString(&in.resName[(size_t)tk * 2], 2));
   }

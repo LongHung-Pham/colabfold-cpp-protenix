@@ -114,7 +114,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.centreRefConformers = flag(r, "centreRefConformers");
   f.paddedAtomKeys = flag(r, "paddedAtomKeys");
   f.qblockAtomKeys = flag(r, "qblockAtomKeys");
-  f.dropTerminalAtoms = code(r, "dropTerminalAtoms", {{"false", 0}, {"true", 1}, {"s:nucleic", 2}});
+  f.dropTerminalAtoms = code(r, "dropTerminalAtoms", {{"false", 0}, {"true", 1}, {"s:nucleic", 2}, {"s:protein", 3}, {"s:all", 4}});
   f.dedupeSelfMsa = code(r, "dedupeSelfMsa", {{"", -1}, {"false", 0}, {"true", 1}});
   f.atomizedElementNames = flag(r, "atomizedElementNames");
   f.atomizedUnknownRestype = code(r, "atomizedUnknownRestype",
@@ -122,7 +122,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.atomizedUnknownMsa = flag(r, "atomizedUnknownMsa");
   f.atomizedBackboneBonds = code(r, "atomizedBackboneBonds", {{"false", 0}, {"true", 1}, {"s:both", 2}});
   f.modifiedAsOneToken = flag(r, "modifiedAsOneToken");
-  f.entityKey = code(r, "entityKey", {{"s:letters", 0}, {"s:kind", 1}, {"s:residues", 2}});
+  f.entityKey = code(r, "entityKey", {{"s:letters", 0}, {"s:kind", 1}, {"s:residues", 2}, {"s:helico", 3}});
   f.chaiMsaFeatures = flag(r, "chaiMsaFeatures");
   const bool fused = cell(r, "fusedTemplateLayout") != "null";
   f.fusedDistogramBins = fused ? number(r, "fusedTemplateLayout.distogramBins", 0) : 0;
@@ -149,6 +149,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.templateGapWhereNoAtoms = flag(r, "templateGapWhereNoAtoms");
   f.ccdUnknownResidue = code(r, "ccdUnknownResidue", {{"false", 0}, {"true", 1}, {"s:cb", 2}});
   f.mainMsaCap = number(r, "mainMsaCap", 0);
+  f.mainMsaKeepRepeats = flag(r, "mainMsaKeepRepeats");
   f.declaredBondFeature = flag(r, "declaredBondFeature");
   f.chaiConformers = flag(r, "chaiConformers");
   f.nativeNonproteinMsa = flag(r, "nativeNonproteinMsa");
@@ -161,6 +162,8 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.modifiedProteinLetter = flag(r, "modifiedProteinLetter");
   f.unresolvedLeavingAtoms = flag(r, "unresolvedLeavingAtoms");
   f.ligandMsaUnk = flag(r, "ligandMsaUnk");
+  f.ligandResidueRestype = flag(r, "ligandResidueRestype");
+  f.mseResidue = code(r, "mseResidue", {{"s:met", 0}, {"s:atomised", 1}, {"null", 2}});
   f.proteinOnlyMsa = flag(r, "proteinOnlyMsa");
   f.zeroDeletions = flag(r, "zeroDeletions");
   f.profileOverAllRows = flag(r, "profileOverAllRows");
@@ -171,6 +174,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.if2ProfileMsa = flag(r, "if2ProfileMsa");
   f.templateModified = code(r, "templateModified", {{"null", 0}, {"s:parent", 0}, {"s:unk_n", 1}, {"s:drop_hit", 2}, {"s:unk_restype", 3}});
   f.templateAltlocFirst = flag(r, "templateAltlocFirst");
+  f.templateBoltzOffsets = flag(r, "templateBoltzOffsets");
   {
     std::string v = cell(r, "constraintFamily");
     if (v == "null") f.constraintFamily = "";
@@ -180,12 +184,30 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.protenixConformers = flag(r, "protenixConformers");
   f.boltz2ConformerSets = flag(r, "boltz2ConformerSets");
   f.intellifold2Conformers = flag(r, "intellifold2Conformers");
+  f.helixfold3Conformers = flag(r, "helixfold3Conformers");
+  f.hf3EmptyTemplates = flag(r, "hf3EmptyTemplates");
+  f.hf3Features = flag(r, "hf3Features");
+  f.hf3TemplateFeatures = flag(r, "hf3TemplateFeatures");
+  f.dedupeUnpairedMsa = flag(r, "dedupeUnpairedMsa");
   f.canonicalSmilesNames = flag(r, "canonicalSmilesNames");
   f.emptyTemplateGapAll = flag(r, "emptyTemplateGapAll");
   f.unknownMasked = flag(r, "unknownMasked");
   f.msaFree = flag(r, "msaFree");
   f.ccdIdealConformers = flag(r, "ccdIdealConformers");
   f.noTemplate = flag(r, "noTemplate");
+  f.templateResolvedOnly = flag(r, "templateResolvedOnly");
+  f.templateUncoveredChainGap = flag(r, "templateUncoveredChainGap");
+  f.protenixTemplateSlots = flag(r, "protenixTemplateSlots");
+  f.rdkitCcdBonds = flag(r, "rdkitCcdBonds");
+  f.ccdRestype = flag(r, "ccdRestype");
+  f.targetDnClass = flag(r, "targetDnClass");
+  f.protenixDnClass = flag(r, "protenixDnClass");
+  {
+    std::string v = cell(r, "familyMsa");
+    if (v == "null") f.familyMsa = "";
+    else if (v == "s:boltz2" || v == "s:intellifold2" || v == "s:rosettafold3" || v == "s:protenix") f.familyMsa = v.substr(2);
+    else refuse(r, "familyMsa", v);
+  }
   return f;
 }
 
@@ -209,7 +231,10 @@ inline const FamilyFlags& familyFor(const std::string& model) {
 // The conventions the featuriser alone reads: not `trunk.dialect.*` lines.
 inline bool featuriserOnlyKey(const std::string& key) {
   static const char* const only[] = {"protenixConformers", "boltz2ConformerSets", "intellifold2Conformers",
-                                     "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers"};
+                                     "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
+                                     "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets",
+                                     "mainMsaKeepRepeats", "helixfold3Conformers", "hf3EmptyTemplates", "hf3Features",
+                                     "dedupeUnpairedMsa", "hf3TemplateFeatures"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }

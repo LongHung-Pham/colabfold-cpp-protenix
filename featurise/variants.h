@@ -22,6 +22,21 @@
 //               Helico's trunk loop none (model.eval(); model/helico.py predict) - inherited, it cost those seeds 3.5
 //               pLDDT. No alignment and no template either (af3_export.h refuses both): Helico's template embedder
 //               only ever builds Protenix's four empty slots (model/template.py)
+//               Modified residues and ligand atoms are UNK (20) in data.py to_features, not Protenix's CCD restype.
+//   openfold3   OpenFold3 preview-2 (OpenFold3 0.4.5, AlQuraishi Lab, Apache-2.0): openbind0's network, featuriser and
+//               widths - openbind0 IS its next release, 0.5.0 - but for the three things 0.5.0 changed (af3-any-model
+//               model_config.py and model_registry.py, which hold both to their own releases): the token
+//               transformer's pair LayerNorm once per block (PER_BLOCK_PAIR_LAYER_NORM: 24 attention_pair_bias
+//               layer_norm_z, where 0.5.0 runs it once for the stack), the column attention's pair bias from the
+//               TRANSPOSED pair (TRANSPOSED_COLUMN_PAIR_BIAS; swapTransposedBias here), and the main MSA's first
+//               16,384 rows kept WITH their repeats (of3_main_msa_dedupe False: 0.5.0's sample_processing/msa.py
+//               added the np.unique)
+//   protenix1   Protenix-v1 (ByteDance, Apache-2.0; Protenix v1.0.0's checkpoint run by Protenix v2.0.0): protenix2's
+//               network at stock AlphaFold 3 widths - c_z 128, triangle heads 4, the diffusion's pair 128 - but for its
+//               template stack, whose triangle multiplication is 128 wide on a 64-channel pair and whose attention is
+//               four heads of 32 (every width read off the blob's shapes, as Helico's are). Its featuriser is
+//               protenix2's in every row (colabfold-jax model_registry.py: PROTENIX_FAMILY shares every _FEATURISE
+//               entry, and every convention tuple names both), so it overrides nothing.
 // (included by dialect.h inside namespace lf)
 
 struct FamilyVariant {
@@ -33,12 +48,35 @@ struct FamilyVariant {
 inline const std::vector<FamilyVariant>& familyVariants() {
   static const std::vector<FamilyVariant> v = {
       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}, {"ccdUnknownResidue", "false"}}},
-      {"helico", "protenix2", {{"msaFree", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
-                              {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"}}},
+      {"openfold3", "openbind0", {{"perBlockPairLayerNorm", "true"}, {"swapTransposedBias", "true"}, {"mainMsaKeepRepeats", "true"}}},
+      // HelixFold3 (Baidu PaddleHelix, 2025-07-14; NON-COMMERCIAL weights): AlphaFold 3's network with HelixFold3's
+      // conventions - colabfold-jax model_registry.py HELIXFOLD3 and its featurise knobs
+      {"helixfold3", "alphafold3", {{"helixfold3Conformers", "true"}, {"translateConformers", "false"},
+                                    {"dropTerminalAtoms", "s:all"}, {"dedupeSelfMsa", "true"}, {"hf3EmptyTemplates", "true"},
+                                    {"paddedAtomKeys", "true"}, {"maskPaddedKeys", "true"}, {"keepLigandLeavingAtoms", "true"},
+                                    {"ligandMsaUnk", "true"}, {"mseResidue", "s:atomised"}, {"ccdUnknownResidue", "true"}, {"hf3Features", "true"}, {"dedupeUnpairedMsa", "true"},
+                                    // its network (colabfold-jax model_config.py's tuples that name helixfold3)
+                                    {"symmetriseBonds", "true"}, {"rawRefCharge", "true"}, {"keyMaskedAtomAttention", "true"},
+                                    {"projectedRelpos", "true"}, {"swapTransposedBias", "true"}, {"templateMeanOverAllSlots", "true"},
+                                    {"templateStackOuterResidual", "true"}, {"distogramBias", "true"}, {"preSymmetrisedPde", "true"},
+                                    {"padSingleCondUnknownDna", "true"}, {"targetDnClass", "true"}, {"preTrunkQuery", "true"},
+                                    {"fusedTemplateEmbedder", "true"}, {"hf3TemplateFeatures", "true"},
+                                    {"relposSameResidue", "true"}, {"msaDoubleAddPair", "true"}, {"bf16TriAttBias", "true"},
+                                    {"templateMultichainMask", "true"}, {"seqIndexRope", "true"}, {"samplerGammaTokenCutoff", "1400"}, {"keysUidFromQueriesLayout", "true"},
+                                    {"msaDepth", "4096"}}},     // (HELIXFOLD3_SETTINGS evoformer.num_msa)
+      {"helico", "protenix2", {{"msaFree", "true"}, {"dedupeSelfMsa", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
+                              {"ccdRestype", "false"}, {"targetDnClass", "false"}, {"protenixDnClass", "false"},
+                              {"atomizedUnknownRestype", "s:nucleic"}, {"entityKey", "s:helico"},
+                              {"dropTerminalAtoms", "s:protein"},
+                              {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"},
+                              {"mseResidue", "null"}}},   // (Helico's MSE is not read against its featuriser: refused, as before)
+      {"protenix1", "protenix2", {}},
       // Protenix v0.5.0 constraint checkpoint (protenix_base_constraint_v0.5.0, Apache-2.0): Protenix v0.5.0 at
       // c_z=128, c_m=64, templateless (noTemplate), with ConstraintEmbedder (pocket + token-level contact +
       // precomputed substructure_z_embedder(0) bias) added into z_init. Keeps stock's 40% per-seed MC-dropout.
-      {"protenix05_constraint", "protenix2", {{"constraintFamily", "s:protenix"}, {"noTemplate", "true"}}},
+      // Keeps targetDnClass/protenixDnClass false for compatibility with 447-wide local protenix05_constraint blobs.
+      {"protenix05_constraint", "protenix2", {{"constraintFamily", "s:protenix"}, {"noTemplate", "true"},
+                                              {"targetDnClass", "false"}, {"protenixDnClass", "false"}}},
   };
   return v;
 }

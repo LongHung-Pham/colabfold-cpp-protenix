@@ -1,18 +1,16 @@
-// The published weights, fetched natively - what cuda/fetch_bundles.py did, so a fold needs no Python either.
+// The published weights, fetched natively, so a fold needs no Python either.
 //
 //   lf::fetch::model(root, "boltz2")    what a model's binary reads, by the --model name: the one table of them
 //                                       (below), every port and python/localfold/worker.py going through it
-//   lf::fetch::bundle(root, "af3")      a registry bundle (shared/bundles/manifests/index.js, generated into
-//                                       bundles.inc): its manifest.json and every shard it names, into root/<directory>
-//   lf::fetch::blob(root, "boltz2")     af3-any-model's own int8 blob (huggingface.co/sokrypton/af3-any-model, pinned
-//                                       below) into root/af3am-<name>/ - the weights af3 folds the AF3 lineage with
+//   lf::fetch::blob(root, "boltz2")     af3-any-model's file for a checkpoint (huggingface.co/sokrypton/af3-any-model,
+//                                       pinned below; int8 unless only another storage is published) into root/af3am-<name>/
+//                                       - every model's weights come from there
 //
 // `root` is the weights directory: a command's --weights-dir, else home() below.
 // Each prints "  <name>: <file> (k/n)" as a piece lands and "<name> -> <dir>" when whole (python/localfold/worker.py turns the
-// first into the page's download status). 🔴 THE MANIFEST LAST: a bundle is "here" when its manifest.json is, so
-// it is written only once every shard it names is, and every file lands through a `.part` renamed when whole - an
-// interrupted download leaves nothing that reads as finished. One fetch a bundle at a time (flock), since the
-// notebook prefetches the default model while a fold may already be asking for it.
+// first into the page's download status). Every file lands through a `.part` renamed when whole - an interrupted
+// download leaves nothing that reads as finished. One fetch a model at a time (flock), since the notebook prefetches
+// the default model while a fold may already be asking for it.
 //
 // AlphaFold 3's blob is Google DeepMind's, for academic non-commercial use: it is fetched only once its terms are
 // accepted - the command's --accept-model-terms=alphafold3, or a yes at a terminal's prompt.
@@ -44,50 +42,98 @@
 
 namespace lf::fetch {
 
-struct BundleEntry { std::string key, directory, remote; };
-#include "bundles.inc"
 
-// af3-any-model's int8 blobs, each at the Hugging Face commit of the revision this port reads: chai1 at its revision 3
-// (relative chain/entity, DX and bond-trunk rows; uploaded at e9da26e6), boltz2 with Boltz's DN rows (ba282d31), the
-// rest at the commit that added AlphaFold 3's
+// af3-any-model's files. 🔴 EVERY ONE IS DOWNLOADED FROM ONE REVISION, AF3_ANY_MODEL_REVISION - the single pin every
+// port (and anything reading `featurise dump-tables`) shares; moving it is the one edit that moves them all. Each entry
+// also names `since`: the commit at which that file's bytes last changed, which is its IDENTITY in the cache (the
+// .source a fetched blob keeps), so re-pinning to a revision that leaves a file's bytes alone re-downloads nothing.
+// featurise/check_blob_pins.py holds the table to Hugging Face: each file (and companion) the same bytes at the
+// revision as at its `since` - run it after moving either.
 inline const std::string AF3_ANY_MODEL = "https://huggingface.co/sokrypton/af3-any-model/resolve/";
+inline const std::string AF3_ANY_MODEL_REVISION = "6174971c32c33c5b33ae57cc1d7b1a623b663854";
 inline const std::string AF3_ANY_MODEL_R2 = "98f787eacd6e49cdba88e044622773a8702f03fe";   // (a blob with no .source)
-struct BlobEntry { std::string name, file, commit, companion = ""; };   // (companion: a file beside it, the same commit)
+struct BlobEntry { std::string name, file, since, companion = ""; };   // (companion: a file beside it, fetched with it)
 inline const std::vector<BlobEntry>& blobTable() {
   static const std::string r2 = AF3_ANY_MODEL_R2, r3 = "e9da26e648c80d7127d4fe31cd41deb288eb2c3a",
-                           boltzDn = "ba282d31e471ec044458e8653dcbbe22150ff346",
+                           // boltz2 with Boltz's DN rows (ba282d31) and, after every one of its records, Boltz-2's
+                           // affinity head (af3/src/affinity.cuh)
+                           boltzAffinity = "e576f94acc4282f6ef868fc6a08ff54b5293cd6a",
                            // chai1 with the trunk half of its restraint columns, for a job's pocket and contact
                            // constraints (af3-any-model PR #11; every r3 tensor unchanged, af3/src/constraints.cuh)
                            chaiRestraints = "409646dfb573f2b008a2c96537cf2d5aca82908a",
+                           // Protenix-2, Mol-1 and both OpenDDE releases with the DNA unknown's two target_feat rows
+                           // (protenix_dn / opendde_dn: a 449-wide target_feat, af3_weights.h withDnRows) and
+                           // per-layer int8 row blocks (colabfold-jax #47)
+                           protenix2Dn = "a801e597dc925ed648742ea2e5b06f3988b5c196",
+                           protenix1Dn = "0c7d5e70c412fec5f9dd8c3dbfa2d4fabe82c0b2", mol1Dn = "19e02f1a7c8998dc8b76fd91bf7a01e4bc221261",
+                           openddeDn = "47c4b67e37ed606c959f91502bf260087de28a43", opendde2Dn = "6174971c32c33c5b33ae57cc1d7b1a623b663854",
                            rf3Absent = "535beb5f1c0f3849d23dcdc9c28a3d2338173266",
                            // biohub's ESMFold2 and ESMFold2-Fast at blob convention 4 (451 s_inputs rows, DN kept),
                            // float32 - the walk's (ef2/make_walk.py) - with each one's language-model shim beside it
                            ef2c4 = "6527d516857d9006063536809505951e2c30df9f",
+                           // ...and their int8 forms (225 and 181 MB against 868 and 698), decoded on the device as
+                           // ESMFold2.1's are: the default since 2026-12-16
+                           ef2Int8 = "03af70e16f4f9f007fb5ae06f7f22c6434b8fca0",
+                           ef2FastInt8 = "3c26c53945b62a0ad3d02b2cd9ee2f94560f033d",
                            // biohub's ESMFold2.1 and ESMFold2.1-Fast (2026-12-03): the two above with a retrained
                            // confidence head, every other record theirs (colabfold-jax converters/esmfold2.py)
                            ef21 = "a6d5b4833d57d5707dd1c22653e9de9e5da186be",
-                           // OpenDDE-v2 (Aureka, the OpenDDE-v2 Community License; colabfold-jax converters/opendde.py)
-                           opendde2 = "73fab36883c193147799069fe40ce9d3b7eb0b10";
+                           af2 = "522ab4089e8ce7776f7aa023f337d6b0c312277a",
+                           rfd4pBlob = "43ae45d2be12a7832c4105858ddf92a6277d25b2",
+                           // ESM3 Small Open (biohub/esm3-sm-open-v1, MIT) with its structure encoder, written by
+                           // colabfold-cuda's dev/tools/export_esm3.py; int8 in each block's four projections
+                           esm3 = "e469ca1e7cb5c2fe0a86d80aeb873b2f4ded5438";
   static const std::vector<BlobEntry> t = {
     {"af3", "alphafold3/af3.int8.bin.zst", r2},     // (Google DeepMind's: academic, non-commercial use, terms first)
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
-    {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzDn},       // (Boltz's DN rows, the DNA unknown)
-    {"protenix2", "protenix/protenix2.int8.bin.zst", r2},
+    {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzAffinity},
+    {"protenix2", "protenix/protenix2.int8.bin.zst", protenix2Dn},
+    // Protenix-v1 (ByteDance, Apache-2.0): Protenix v1.0.0's checkpoint (af3-any-model converters/protenix2.py)
+    {"protenix1", "protenix/protenix1.int8.bin.zst", protenix1Dn},
     // Protenix v0.5.0 constraint checkpoint (converted locally via tools/convert_protenix_constraint.py)
     {"protenix05_constraint", "protenix/protenix05_constraint.int8.bin.zst", ""},
     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)
     {"openbind0", "openfold3/openbind0.int8.bin.zst", r2},
-    {"opendde", "opendde/opendde.int8.bin.zst", r2},
-    {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2},
+    // OpenFold3 preview-2 (AlQuraishi Lab, Apache-2.0): the release before openbind0 (OpenFold3 0.4.5)
+    {"openfold3", "openfold3/openfold3.int8.bin.zst", r2},
+    {"opendde", "opendde/opendde.int8.bin.zst", openddeDn},
+    // (OpenDDE-v2: Aureka, the OpenDDE-v2 Community License; colabfold-jax converters/opendde.py)
+    {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2Dn},
     // Helico (Open-Athena, Apache-2.0): int8 at the commit that published it (af3-any-model converters/helico.py)
     {"helico", "helico/helico.int8.bin.zst", "033ef45e33bfad72476e240ece6a8c78630399bb"},
-    // Mol-1 (Molence Bio, Apache-2.0): int8 at the commit that published it
-    {"mol1", "mol1/mol1.int8.bin.zst", "1b41e3337b861081c321420c3f4a40ff9e2a6044"},
+    // HelixFold3 (Baidu PaddleHelix, the 2025-07-14 weights; colabfold-jax converters/helixfold3.py). NON-COMMERCIAL:
+    // HelixFold3's code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike
+    // terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows) -
+    // https://github.com/PaddlePaddle/PaddleHelix/tree/dev/apps/protein_folding/helixfold3 (said again on fetching it)
+    {"helixfold3", "helixfold3/helixfold3.int8.bin.zst", "6174971c32c33c5b33ae57cc1d7b1a623b663854"},
+    // Mol-1 (Molence Bio, Apache-2.0)
+    {"mol1", "mol1/mol1.int8.bin.zst", mol1Dn},
     {"esm2", "lm/esm2.bin.zst", r2},                // (chai-1's ESM2 3B: int8 as published, its only form)
     {"esmc", "lm/esmc.bin.zst", ef2c4},             // (ESMFold2's ESM-C 6B: int8 as published, its only form)
-    {"esmfold2", "esmfold2/esmfold2.bin.zst", ef2c4, "esmfold2/esmfold2.lm.npz"},
-    {"esmfold2_fast", "esmfold2/esmfold2_fast.bin.zst", ef2c4, "esmfold2/esmfold2_fast.lm.npz"},
+    // (ESMFold2-fast's ESM-C 300M and 600M, int8 as published - 1.6e-2 relRMS from the float model)
+    {"esmc_300m", "lm/esmc_300m.bin.zst", ef2c4},
+    {"esmc_600m", "lm/esmc_600m.bin.zst", ef2c4},
+    {"esm3", "lm/esm3.int8.bin.zst", esm3},       // (cf-plm --model=esm3-small; lm/esm3.bin.zst the float one)
+    {"esmfold2", "esmfold2/esmfold2.int8.bin.zst", ef2Int8, "esmfold2/esmfold2.lm.npz"},
+    {"esmfold2_fast", "esmfold2/esmfold2_fast.int8.bin.zst", ef2FastInt8, "esmfold2/esmfold2_fast.lm.npz"},
+    // ESMFold2-fast 600M and 300M (Synthyra's releases, on ESM-C 600M and 300M): int8 as the 2.1 releases are, read
+    // through ef2's small walk (small_walk.cuh)
+    // RFD4-Proteina (nvidia/RFD4-Proteina, BSD 3-Clause): its state dict as records, re-stored int8, and its config.json
+    {"rfd4p", "rfd4p/rfd4p.int8.bin.zst", rfd4pBlob, "rfd4p/config.json"},
+    // AlphaFold 2 (DeepMind's, CC BY 4.0): its .npz arrays as records, re-stored int8 - the walk converts at load
+    {"model_1_ptm", "alphafold2/model_1_ptm.int8.bin.zst", af2},
+    {"model_2_ptm", "alphafold2/model_2_ptm.int8.bin.zst", af2},
+    {"model_3_ptm", "alphafold2/model_3_ptm.int8.bin.zst", af2},
+    {"model_4_ptm", "alphafold2/model_4_ptm.int8.bin.zst", af2},
+    {"model_5_ptm", "alphafold2/model_5_ptm.int8.bin.zst", af2},
+    {"model_1_multimer_v3", "alphafold2/model_1_multimer_v3.int8.bin.zst", af2},
+    {"model_2_multimer_v3", "alphafold2/model_2_multimer_v3.int8.bin.zst", af2},
+    {"model_3_multimer_v3", "alphafold2/model_3_multimer_v3.int8.bin.zst", af2},
+    {"model_4_multimer_v3", "alphafold2/model_4_multimer_v3.int8.bin.zst", af2},
+    {"model_5_multimer_v3", "alphafold2/model_5_multimer_v3.int8.bin.zst", af2},
+    {"esmfold2_lm600m", "esmfold2/esmfold2_lm600m.int8.bin.zst", ef2c4, "esmfold2/esmfold2_lm600m.lm.npz"},
+    {"esmfold2_lm300m", "esmfold2/esmfold2_lm300m.int8.bin.zst", ef2c4, "esmfold2/esmfold2_lm300m.lm.npz"},
     // (ESMFold2.1: int8 as the AF3 lineage's are - 225 and 181 MB against 868 and 698 float32 - decoded on the device)
     {"esmfold2_1", "esmfold2/esmfold2_1.int8.bin.zst", ef21, "esmfold2/esmfold2_1.lm.npz"},
     {"esmfold2_1_fast", "esmfold2/esmfold2_1_fast.int8.bin.zst", ef21, "esmfold2/esmfold2_1_fast.lm.npz"},
@@ -208,7 +254,7 @@ inline std::string blob(const std::string& root, const std::string& name) {
   if (!entry) throw std::runtime_error("af3-any-model has no blob named " + name);
   const std::string& file = entry->file;
   std::string dest = root + "/af3am-" + name, path = dest + "/" + file.substr(file.rfind('/') + 1), source = dest + "/.source";
-  if (entry->commit.empty()) {
+  if (entry->since.empty()) {
     int foundBlobs = 0;
     if (DIR* d = opendir(dest.c_str())) {
       while (dirent* e = readdir(d)) {
@@ -226,30 +272,34 @@ inline std::string blob(const std::string& root, const std::string& name) {
     throw std::runtime_error(name + " weights not found in " + dest +
                              ": place the converted *.bin.zst blob there (this model has no remote download)");
   }
-  std::string url = AF3_ANY_MODEL + entry->commit + "/" + file;
-  // 🔴 A BLOB REMEMBERS WHICH COMMIT IT CAME FROM (<dir>/.source), as a bundle does: a new revision keeps the file name,
+  // url: where it is fetched from (the one revision); identity: which bytes those are (the commit they date from)
+  std::string url = AF3_ANY_MODEL + AF3_ANY_MODEL_REVISION + "/" + file, identity = AF3_ANY_MODEL + entry->since + "/" + file;
+  // 🔴 A BLOB REMEMBERS WHICH BYTES IT HOLDS (<dir>/.source, the identity): a new revision keeps the file name,
   // so without it a re-pin would fold with the old bytes for ever. A blob with no .source predates it and is r2's.
   const std::string companion = entry->companion.empty() ? "" : dest + "/" + entry->companion.substr(entry->companion.rfind('/') + 1);
   auto current = [&] {
     return exists(path) && (companion.empty() || exists(companion)) &&
-           (exists(source) ? readFile(source) == url : AF3_ANY_MODEL + AF3_ANY_MODEL_R2 + "/" + file == url);
+           (exists(source) ? readFile(source) == identity : AF3_ANY_MODEL + AF3_ANY_MODEL_R2 + "/" + file == identity);
   };
   if (current()) return dest;
   if (name == "af3" && !acceptedAf3Terms())
     throw std::runtime_error("AlphaFold 3's parameters need its terms accepted first: pass --accept-model-terms=alphafold3");
+  if (name == "helixfold3")
+    std::cerr << "HelixFold3: its code and weights are licensed for non-commercial use only (Attribution-NonCommercial-"
+                 "ShareAlike), and its terms forbid incorporating it into unauthorised automated systems (screening or "
+                 "design workflows): https://github.com/PaddlePaddle/PaddleHelix/tree/dev/apps/protein_folding/helixfold3\n";
   makeDirs(dest);
   Lock lock(dest);
   if (current()) return dest;
-  // what goes before a fetch: this blob and its companion, and EVERY other *.bin.zst the directory holds - a re-pin
-  // may change the file's NAME (esmfold2_1.bin.zst -> esmfold2_1.int8.bin.zst), and a directory left holding two
-  // blobs is one the loader refuses (findBlob: "more than one *.bin.zst")
+  // what goes before a fetch: this blob and its companion, and the blob the LAST fetch wrote (the file its .source
+  // names) - a re-pin may change the file's NAME (esmfold2_1.bin.zst -> esmfold2_1.int8.bin.zst).
+  // 🔴 NOTHING ELSE: a *.bin.zst this fetch did not write is somebody's own (a float32 blob dropped in beside ours, #19)
+  // and was deleted as "stale". It stays, and the loader still selects ours by .source (findBlob).
   std::vector<std::string> stale = {path, companion};
-  if (DIR* d = opendir(dest.c_str())) {
-    while (dirent* e = readdir(d)) {
-      std::string n = e->d_name;
-      if (n.size() > 8 && !n.compare(n.size() - 8, 8, ".bin.zst") && dest + "/" + n != path) stale.push_back(dest + "/" + n);
-    }
-    closedir(d);
+  if (exists(source)) {
+    std::string previous = trimWs(readFile(source));
+    previous = dest + "/" + previous.substr(previous.rfind('/') + 1);
+    if (previous != path) stale.push_back(previous);
   }
   for (const std::string& old : stale) {
     if (old.empty() || !exists(old)) continue;
@@ -300,109 +350,14 @@ inline std::string blob(const std::string& root, const std::string& name) {
     if (fileSize(joined) != size) throw std::runtime_error(url + ": " + std::to_string(fileSize(joined)) + " bytes, not " + std::to_string(size));
     if (rename(joined.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + joined);
     if (!companion.empty()) {
-      download(AF3_ANY_MODEL + entry->commit + "/" + entry->companion, companion + ".part");
+      download(AF3_ANY_MODEL + AF3_ANY_MODEL_REVISION + "/" + entry->companion, companion + ".part");
       if (rename((companion + ".part").c_str(), companion.c_str()) != 0) throw std::runtime_error("cannot rename " + companion + ".part");
     }
     FILE* f = fopen(source.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write " + source);
-    fwrite(url.data(), 1, url.size(), f); fclose(f);
+    fwrite(identity.data(), 1, identity.size(), f); fclose(f);
   }
   printf("%s -> %s\n", name.c_str(), dest.c_str()); fflush(stdout);
-  return dest;
-}
-
-// 🔴 A BUNDLE REMEMBERS WHICH REMOTE IT CAME FROM (<dir>/.source). The registry pins each bundle to a commit, and a
-// re-pin that keeps the shard names (weights-NN...) would otherwise leave the old bytes in place forever - a whole
-// manifest never refetched, or an interrupted download's old shards kept under a new manifest. A different remote
-// empties the directory and fetches it again; a directory with no .source (fetched before it existed) is taken as is.
-inline void emptyBundleDir(const std::string& dest) {
-  if (DIR* d = opendir(dest.c_str())) {
-    while (dirent* e = readdir(d)) {
-      std::string n = e->d_name;
-      if (n == "." || n == ".." || n == ".fetch.lock") continue;
-      std::remove((dest + "/" + n).c_str());
-    }
-    closedir(d);
-  }
-}
-inline std::string bundle(const std::string& root, const std::string& key) {
-  const BundleEntry* entry = nullptr;
-  for (auto& b : bundleTable()) if (b.key == key) entry = &b;
-  if (!entry) throw std::runtime_error("no bundle " + key + " in shared/bundles/manifests/index.js");
-  std::string dest = root + "/" + entry->directory, manifest = dest + "/manifest.json", source = dest + "/.source";
-  auto current = [&] { return exists(manifest) && (!exists(source) || readFile(source) == entry->remote); };
-  if (current()) return dest;
-  if (entry->remote.empty()) throw std::runtime_error(key + " has no published remote");
-  makeDirs(dest);
-  Lock lock(dest);
-  if (current()) return dest;
-  if (exists(source) ? readFile(source) != entry->remote : exists(manifest)) {
-    printf("  %s: the registry pins another revision; fetching it afresh\n", key.c_str()); fflush(stdout);
-    emptyBundleDir(dest);
-  }
-  { FILE* f = fopen(source.c_str(), "wb"); if (!f) throw std::runtime_error("cannot write " + source);
-    fwrite(entry->remote.data(), 1, entry->remote.size(), f); fclose(f); }
-  download(entry->remote + "manifest.json", manifest + ".fetching");
-  Json m = parseJson(readFile(manifest + ".fetching"));
-  std::set<std::string> files;
-  if (const Json* tensors = m.get("tensors"))
-    for (auto& [name, record] : tensors->o) if (const Json* f = record.get("file")) files.insert(f->s);
-  std::vector<std::function<void()>> jobs;
-  size_t present = 0;
-  for (auto& f : files) {
-    if (exists(dest + "/" + f)) { ++present; continue; }      // (a shard of THIS remote: the directory was emptied otherwise)
-    jobs.push_back([=] { download(entry->remote + f, dest + "/" + f); });
-  }
-  inParallel(jobs, [&](size_t done) { printf("  %s: shard (%zu/%zu)\n", key.c_str(), present + done, files.size()); fflush(stdout); });
-  if (rename((manifest + ".fetching").c_str(), manifest.c_str()) != 0) throw std::runtime_error("cannot rename " + manifest);
-  printf("%s -> %s\n", key.c_str(), dest.c_str()); fflush(stdout);
-  return dest;
-}
-
-// ---------------------------------------------------------------- RFD4-Proteina's int8 bundle
-// The bundle LocalFold's page designs with: sokrypton/rfd4-proteina-webgpu's int8 export of nvidia/RFD4-Proteina
-// (BSD 3-Clause, the Institute for Protein Design, University of Washington), at the commit LocalFold's
-// model-rfd4p-int8/ was copied from - its manifest records byte offsets into these shards, so the pin is what keeps
-// the two agreeing. Into root/model-rfd4p-int8/ in the layout every port reads: config.json, shards/<file>, and
-// manifest.json last, with a .source as a bundle has.
-inline const std::string RFD4P_INT8 =
-    "https://raw.githubusercontent.com/sokrypton/rfd4-proteina-webgpu/7e93c47674eb04febff48c24e34388209f8718c3/weights/";
-inline std::string rfd4p(const std::string& root) {
-  std::string dest = root + "/model-rfd4p-int8", manifest = dest + "/manifest.json", source = dest + "/.source";
-  auto current = [&] { return exists(manifest) && (!exists(source) || readFile(source) == RFD4P_INT8); };
-  if (current()) return dest;
-  makeDirs(dest + "/shards");
-  Lock lock(dest);
-  if (current()) return dest;
-  if (exists(source) && readFile(source) != RFD4P_INT8) {
-    printf("  rfd4p: another revision is pinned; fetching it afresh\n"); fflush(stdout);
-    emptyBundleDir(dest + "/shards");
-    std::remove(manifest.c_str());
-  }
-  { FILE* f = fopen(source.c_str(), "wb"); if (!f) throw std::runtime_error("cannot write " + source);
-    fwrite(RFD4P_INT8.data(), 1, RFD4P_INT8.size(), f); fclose(f); }
-  download(RFD4P_INT8 + "int8/manifest.json", manifest + ".fetching");
-  Json m = parseJson(readFile(manifest + ".fetching"));
-  std::vector<std::pair<std::string, long long>> files;
-  if (const Json* shards = m.get("shards"))
-    for (auto& s : shards->a)
-      if (const Json* f = s.get("file")) files.push_back({f->s, s.get("bytes") ? (long long)s.get("bytes")->n : -1});
-  if (files.empty()) throw std::runtime_error(RFD4P_INT8 + "int8/manifest.json names no shards");
-  download(RFD4P_INT8 + "config.json", dest + "/config.json");
-  std::vector<std::function<void()>> jobs;
-  size_t present = 0;
-  for (auto& file : files) {
-    std::string f = file.first, path = dest + "/shards/" + f;      // (named, not bound: C++17 captures no binding)
-    long long bytes = file.second;
-    if (exists(path) && (bytes < 0 || fileSize(path) == bytes)) { ++present; continue; }
-    jobs.push_back([=] {
-      download(RFD4P_INT8 + "int8/" + f, path);
-      if (bytes >= 0 && fileSize(path) != bytes) throw std::runtime_error(f + ": " + std::to_string(fileSize(path)) + " bytes, not " + std::to_string(bytes));
-    });
-  }
-  inParallel(jobs, [&](size_t done) { printf("  rfd4p: shard (%zu/%zu)\n", present + done, files.size()); fflush(stdout); });
-  if (rename((manifest + ".fetching").c_str(), manifest.c_str()) != 0) throw std::runtime_error("cannot rename " + manifest);
-  printf("rfd4p -> %s\n", dest.c_str()); fflush(stdout);
   return dest;
 }
 
@@ -432,17 +387,16 @@ inline std::string ccd(const std::string& root) {
 }
 
 // ---------------------------------------------------------------- by model: what each binary reads
-// The AF3 lineage folds from af3-any-model's int8 blobs - not the registry's int5 bundles of the same names, which
-// are the website's - chai-1 with ESM2 3B beside its own; AlphaFold 2's model 1 of each whole and models 2-5 as
-// their deltas on it; ESMFold2 a trunk and its ESM-C tower - the released ESMFold2 and ESMFold2-Fast af3-any-model's
+// Every model reads af3-any-model's file for it: the AF3 lineage its int8 blob, chai-1 with ESM2 3B beside its own; AlphaFold 2's ten models DeepMind's arrays as published,
+// each whole; ESMFold2 a trunk and its ESM-C tower - the released ESMFold2 and ESMFold2-Fast af3-any-model's
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix05_constraint", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1", "helico"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "protenix05_constraint", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico", "helixfold3"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, protenix05_constraint, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, protenix1, protenix05_constraint, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico, helixfold3 (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)
@@ -469,15 +423,13 @@ inline ModelWeights model(const std::string& root, const std::string& name) {
   bool monomer = name.size() == 11 && name.compare(0, 6, "model_") == 0 && name.compare(7, 4, "_ptm") == 0;
   bool multimer = name.size() == 19 && name.compare(0, 6, "model_") == 0 && name.compare(7, 12, "_multimer_v3") == 0;
   if ((monomer || multimer) && name[6] >= '1' && name[6] <= '5') {
-    std::string family = monomer ? "monomer" : "multimer";
-    ModelWeights w{"af2", {bundle(root, family)}};
-    if (name[6] != '1') w.dirs.push_back(bundle(root, family + "-" + name[6]));
-    return w;
+    return {"af2", {blob(root, name)}};          // (each model whole, as DeepMind published it)
   }
   if (name == "bioemu2") return {"bioemu2", {blob(root, "bioemu2")}};     // (af3-any-model's blob, read as it is)
-  if (name == "rfd4p") return {"rfd4p", {rfd4p(root)}};
-  if (name == "ef2-fast-600m") return {"ef2", {bundle(root, "ef2-fast-600m"), bundle(root, "esmc")}};
-  if (name == "ef2-fast-300m") return {"ef2", {bundle(root, "ef2-fast-300m"), bundle(root, "esmc-300m")}};
+  if (name == "rfd4p") return {"rfd4p", {blob(root, "rfd4p")}};     // (and its config.json, beside it)
+  // (af3-any-model's blobs, read as published)
+  if (name == "ef2-fast-600m") return {"ef2", {blob(root, "esmfold2_lm600m"), blob(root, "esmc_600m")}};
+  if (name == "ef2-fast-300m") return {"ef2", {blob(root, "esmfold2_lm300m"), blob(root, "esmc_300m")}};
   if (name == "ef2" || name == "ef2-fast")          // biohub's released ESMFold2 and ESMFold2-Fast, on ESM-C 6B
     return {"ef2", {blob(root, name == "ef2" ? "esmfold2" : "esmfold2_fast"), blob(root, "esmc")}};
   if (name == "ef2.1" || name == "ef2.1-fast")      // ...and their 2.1 releases (a retrained confidence head)

@@ -28,7 +28,8 @@ int main(int argc, char** argv) {
         bool refused = false;
         try { reader(input(flag)); }
         catch (const std::runtime_error& e) {
-          refused = std::string(e.what()).find("metal") != std::string::npos;
+          refused = std::string(e.what()).find("metal") != std::string::npos &&
+                    std::string(e.what()).find("component TST") != std::string::npos;
         }
         if (!refused) throw std::runtime_error("declared coordination was not refused");
         ++checks;

@@ -145,6 +145,8 @@ class BoundaryTest(unittest.TestCase):
     def test_reserved_topology_and_insertion_codes_refuse_early(self):
         job = request(); job['_bondsAreTopology'] = True
         self.prepare(job, error='reserved for structural')
+        self.prepare(CIF + '\n_folding_residue_aliases.comp_id L:1\n', '.cif',
+                     error='JAX-prepared residue aliases; use the original CIF')
         # The common CIF reader omits insertion codes; inspect original rows.
         text = CIF.replace('_atom_site.B_iso_or_equiv', '_atom_site.pdbx_PDB_ins_code\n_atom_site.B_iso_or_equiv')
         text = text.replace(' 1 0\n', ' 1 A 0\n')
@@ -175,10 +177,58 @@ class BoundaryTest(unittest.TestCase):
             with self.subTest(change=changed):
                 self.prepare(source.replace(original, changed), '.cif', flags=flags,
                              error='incomplete reference conflicts')
+        # A mixed CCD table gives non-stereo components null stereo cells.
+        # Missing labels make no claim; explicit N/R/S still must match.
+        for stereo in ('?', '.', 'N', 'R'):
+            with self.subTest(stereo=stereo):
+                labelled = source.replace('_chem_comp_atom.charge\n',
+                    '_chem_comp_atom.charge\n_chem_comp_atom.pdbx_stereo_config\n')
+                labelled = labelled.replace('CUS C1 C 0\n', f'CUS C1 C 0 {stereo}\n')
+                labelled = labelled.replace('CUS N1 N 0\n', f'CUS N1 N 0 {stereo}\n')
+                self.prepare(labelled, '.cif', flags=flags,
+                             error=None if stereo in ('?', '.') else 'incomplete reference conflicts')
         # An unknown charge in both sources still supplies no charge authority.
         dictionary.write_text(reference.replace('CUS C1 C 0', 'CUS C1 C ?'))
         self.prepare(source.replace('CUS C1 C 0', 'CUS C1 C ?'), '.cif', flags=flags,
                      error='incomplete reference conflicts')
+
+    def test_reference_letter_recovery_preserves_authored_chemistry(self):
+        atoms = ('loop_\n_chem_comp_atom.comp_id\n_chem_comp_atom.atom_id\n'
+                 '_chem_comp_atom.type_symbol\n_chem_comp_atom.charge\n'
+                 '_chem_comp_atom.model_Cartn_x\n_chem_comp_atom.model_Cartn_y\n_chem_comp_atom.model_Cartn_z\n'
+                 'CUS N N 0 0 0 0\nCUS CA C 0 1 0 0\nCUS C C 0 2 0 0\n'
+                 'CUS O O 0 3 0 0\nCUS CB C 0 1 1 0\n')
+        bonds = ('loop_\n_chem_comp_bond.comp_id\n_chem_comp_bond.atom_id_1\n'
+                 '_chem_comp_bond.atom_id_2\n_chem_comp_bond.value_order\n'
+                 'CUS N CA SING\nCUS CA C SING\nCUS C O DOUB\nCUS CA CB SING\n')
+        definition = ('_chem_comp.id CUS\n_chem_comp.type "L-PEPTIDE LINKING"\n'
+                      '_chem_comp.mon_nstd_parent_comp_id ALA\n' + atoms + bonds)
+        dictionary = self.root / 'components.cif'
+        dictionary.write_text('data_CUS\n_chem_comp.one_letter_code Q\n' + definition)
+        cases = [('reference', definition, 'Q'),
+                 ('coordinates', definition.replace('0 1 1 0', '0 1 2 0'), 'Q'),
+                 ('reordered_bond', definition.replace('CUS CA CB SING', 'CUS CB CA SING'), 'Q'),
+                 ('hydrogen', definition.replace('CUS CB C 0 1 1 0', 'CUS CB C 0 1 1 0\nCUS H H 0 0 1 0'), 'Q'),
+                 ('extra_atom', definition.replace('CUS CB C 0 1 1 0', 'CUS CB C 0 1 1 0\nCUS S S 0 0 1 0'), None),
+                 ('charge', definition.replace('CUS CB C 0', 'CUS CB C 1'), None),
+                 ('unknown_charge', definition.replace('CUS CB C 0', 'CUS CB C ?'), None),
+                 ('bond_order', definition.replace('CUS CA CB SING', 'CUS CA CB DOUB'), None),
+                 ('missing_bond', definition.replace('CUS CA CB SING\n', ''), None)]
+        cases += [(f'authored_{letter}', f'_chem_comp.one_letter_code {letter}\n' + definition, letter)
+                  for letter in ('C', 'X', '?', '.')]
+        (self.root / 'CUS.cif').write_text(dictionary.read_text())
+        for dictionary_flags in ((f'--ccd={dictionary}',), (f'--ccd-dir={self.root}',),
+                                 (f'--ccd-dir={self.root / "empty"}',)):
+            for name, reference, expected in cases:
+                with self.subTest(case=name, dictionary=dictionary_flags):
+                    out = self.prepare(CIF.replace('ALA', 'CUS') + reference, '.cif',
+                                       flags=dictionary_flags)['userCCD']
+                    if dictionary_flags[0].endswith('/empty') and not name.startswith('authored_'):
+                        expected = None
+                    if expected is None:
+                        self.assertNotIn('_chem_comp.one_letter_code', out)
+                    else:
+                        self.assertIn(f'_chem_comp.one_letter_code {expected}\n', out)
 
     def test_structural_sequence_numbering(self):
         out=self.prepare(CIF,'.cif')
@@ -326,6 +376,61 @@ _condition_coordinate_1_atom.val2
         self.assertEqual(t['mmcif'].count(' CA '),2)
         self.assertNotIn(' CB ',t['mmcif'])
 
+    def test_internal_template_uses_one_source_per_group(self):
+        group = CIF + '''loop_
+_condition_CoordinateGroup_1_atom.idx0
+_condition_CoordinateGroup_1_atom.val
+1 7
+6 7
+#
+'''
+        saved = '''loop_
+_condition_InternalCoordinate_1_atom.idx0
+_condition_InternalCoordinate_1_atom.val0
+_condition_InternalCoordinate_1_atom.val1
+_condition_InternalCoordinate_1_atom.val2
+'''
+        for rows in ('1 10 20 30', '6 40 50 60', '1 10 20 30\n6 . ? .',
+                     '1 10 20 30\n6 40 . 60'):
+            with self.subTest(rows=rows):
+                self.prepare(group + saved + rows + '\n', '.cif',
+                             error='Incomplete internal coordinate targets')
+
+        def template(extra):
+            job = self.prepare(group + extra, '.cif')
+            target, = job['sequences'][0]['protein']['templates']
+            self.assertEqual(target['queryIndices'], [0, 1])
+            return target['mmcif']
+
+        original = template('')
+        self.assertEqual(template(saved + '1 . ? .\n6 nan nan nan\n'), original)
+        translated = template(saved + '6 40 50 60\n1 10 20 30\n')
+        self.assertNotEqual(translated, original)
+        self.assertIn('10 20 30', translated)
+        self.assertIn('40 50 60', translated)
+
+    def test_bad_target_numbers_are_not_missing_coordinates(self):
+        for name in ('coordinate', 'InternalCoordinate'):
+            columns = ''.join(f'_condition_{name}_1_atom.{key}\n'
+                              for key in ('idx0', 'val0', 'val1', 'val2'))
+            for value in ('broken', '1x', 'inf', '1e400'):
+                with self.subTest(name=name, value=value):
+                    self.prepare(CIF + 'loop_\n' + columns + f'1 {value} {value} {value}\n',
+                                 '.cif', error='Invalid coordinate target')
+
+    def test_af2_template_limit(self):
+        templates = [dict(mmcif=CIF.replace('data_input', f'data_hit{i}'),
+                          queryIndices=[i % 2], templateIndices=[i % 2]) for i in range(5)]
+        for model in ('af2_ptm', 'af2_multimer'):
+            for count in range(6):
+                with self.subTest(model=model, count=count):
+                    controls = dict(chains={'X': dict(templates=templates[:count])})
+                    source = CIF + transport(controls, 'controls').split('\n', 1)[1]
+                    error = 'four template slots' if count == 5 else None
+                    out = self.prepare(source, '.cif', model, error=error)
+                    if not error:
+                        self.assertEqual(out['sequences'][0]['protein']['templates'], templates[:count])
+
     def test_public_prepared_cif_relocates_controls(self):
         (self.root / 'msa.a3m').write_text('>query\nAG\n>hit\nA-\n')
         (self.root / 'hit.cif').write_text(CIF)
@@ -356,7 +461,9 @@ _condition_coordinate_1_atom.val2
         for mirror, tag, omit, error in [
                 (False, 'R', False, None), (True, 'S', False, None),
                 (False, 'S', False, 'conflicts'),
-                (False, 'R', True, 'four explicit')]:
+                # (three explicit neighbours: the missing hydrogen ranks lowest and points away, as a lone pair
+                # does - colabfold-jax's RDKit adds it implicitly and labels the centre the same way)
+                (False, 'R', True, None), (False, 'S', True, 'conflicts')]:
             with self.subTest(mirror=mirror, tag=tag, omit=omit):
                 atoms = [('C', 'C', 0, 0, 0), ('F', 'F', 1, -1, -1),
                          ('CL', 'Cl', -1, 1, -1), ('BR', 'Br', -1, -1, 1),
@@ -415,18 +522,32 @@ _condition_coordinate_1_atom.val2
                     element, mask = ('batch.refElement', 'batch.refMask') if port == 'af3' else ('element', 'atom_pad_mask')
                     self.assertEqual([z for z, present in zip(fields[element], fields[mask]) if present], [atomic_number])
 
-    def test_direct_native_reader_refuses_typed_coordination(self):
-        job = request()
-        job.update(bondedAtomPairs=[[['X', 1, 'C'], ['X', 2, 'N']]],
-                   bondedAtomTypes=['metalc'], bondedAtomOrders=['sing'])
-        source = self.root / 'typed.json'
-        source.write_text(json.dumps(job))
-        for port in ('af3', 'bioemu2'):
-            with self.subTest(port=port):
-                result = subprocess.run([str(BINARY), f'{port}-featurise', str(self.root / 'features'),
-                                         '--no-weights', '--family=af3', f'--job={source}'], capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('coordination', result.stderr)
+    def test_direct_native_reader_keeps_coordination_out(self):
+        # (a metalc bond reaches no family's features but rosettafold3's - colabfold-jax leaves it out of
+        # covalent_bond_pairs and every covale-only gather, and rf3 keeps it in its retained bond graph, which is not built
+        # here and so is refused by name): the job's features are the job's without the bond
+        plain = request()
+        typed = request()
+        typed.update(bondedAtomPairs=[[['X', 1, 'C'], ['X', 2, 'N']]],
+                     bondedAtomTypes=['metalc'], bondedAtomOrders=['sing'])
+        for name, job in (('plain', plain), ('typed', typed)):
+            (self.root / f'{name}.json').write_text(json.dumps(job))
+        for port, family in (('af3', 'af3'), ('bioemu2', 'af3'), ('af3', 'rosettafold3')):
+            with self.subTest(port=port, family=family):
+                out = {}
+                for name in ('plain', 'typed'):
+                    dest = self.root / f'features-{port}-{family}-{name}'
+                    result = subprocess.run([str(BINARY), f'{port}-featurise', str(dest), '--no-weights', f'--family={family}',
+                                             f'--job={self.root / (name + ".json")}'], capture_output=True, text=True)
+                    out[name] = (result, dest)
+                result, dest = out['typed']
+                if family == 'rosettafold3':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('coordination', result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for file in ('model.idx', 'model.bin'):
+                    self.assertEqual((dest / file).read_bytes(), (out['plain'][1] / file).read_bytes())
 
     def test_refusals(self):
         cases=[]
@@ -434,8 +555,16 @@ _condition_coordinate_1_atom.val2
             job=request();job['sequences'][0]['protein'][field]=None
             cases.append((job,'requests a database search'))
         job=request();job['sequences'][0]['protein']['unpairedMsa']='>q\nAG\n>bad\nAAA\n';cases.append((job,'aligned length 3'))
-        job=request();job['bondedAtomPairs']=[[['X',1,'SG'],['X',2,'N']]];job['bondedAtomTypes']=['metalc'];cases.append((job,'coordination'))
-        job=request();job['modelSeeds']=[1,2];cases.append((job,'one seed'))
+        # (a metalc bond is read, as colabfold-jax's folding_input reads it, and carried to the featuriser, which leaves it
+        # out of every family's features but rosettafold3's - test_direct_native_reader_keeps_coordination_out)
+        job=request();job['bondedAtomPairs']=[[['X',1,'SG'],['X',2,'N']]];job['bondedAtomTypes']=['metalc']
+        self.assertEqual(self.prepare(job)['bondedAtomTypes'],['metalc'])
+        job=request();job['modelSeeds']=[1,2]
+        prepared_multi=self.prepare(job)
+        self.assertEqual(prepared_multi['modelSeeds'],[1,2])
+        for single_seed_model in ('af2_ptm', 'esmfold2', 'bioemu2'):
+            with self.subTest(model=single_seed_model):
+                self.prepare(job,model=single_seed_model,error='one seed')
         job=request();job['name']='../bad';cases.append((job,'filename'))
         for contents,error in cases:
             with self.subTest(error=error): self.prepare(contents,error=error)
@@ -446,6 +575,29 @@ _condition_coordinate_1_atom.val2
                           (CIF+"_extra.a 'unterminated",'Unterminated CIF quoted value'),
                           (CIF+'_extra.a\n;unterminated','Unterminated CIF multiline value')]:
             self.prepare(bad,'.cif',error=error)
+
+    def test_esmfold2_protein_msa_policy(self):
+        msa = '>query\nAG\n>hit\nA-\n'
+        (self.root / 'chain.a3m').write_text(msa)
+        for model in ('esmfold2', 'esmfold2_1', 'esmfold2_fast', 'esmfold2_1_fast'):
+            with self.subTest(model=model, kind='protein-json'):
+                job = request()
+                job['sequences'][0]['protein']['unpairedMsa'] = msa
+                out = self.prepare(job, model=model)
+                self.assertEqual(out['sequences'][0]['protein']['unpairedMsa'], msa)
+            with self.subTest(model=model, kind='protein-cif'):
+                source = CIF + '_msa_paths_by_chain_id.X chain.a3m\n'
+                out = self.prepare(source, '.cif', model=model)
+                self.assertEqual(out['sequences'][0]['protein']['unpairedMsa'], msa)
+            with self.subTest(model=model, kind='rna-json'):
+                job = request()
+                job['sequences'] = [{'rna': dict(id='R', sequence='AC', unpairedMsa='>q\nAC\n>h\nAU\n')}]
+                self.prepare(job, model=model, error='has no encoder for supplied RNA MSA')
+        for model in ('esmfold2_lm600m', 'esmfold2_lm300m'):
+            with self.subTest(model=model, kind='protein-json'):
+                job = request()
+                job['sequences'][0]['protein']['unpairedMsa'] = msa
+                self.prepare(job, model=model, error='has no encoder for supplied MSA')
 
 
 if __name__=='__main__': unittest.main(verbosity=2)

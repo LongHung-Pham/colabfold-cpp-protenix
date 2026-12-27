@@ -4,7 +4,7 @@
 // it, and pdb.template - the page's PDB records with each atom's index where its coordinates go.
 //
 //   ef2-featurise <out dir> (--job=<AF3 job.json> | --sequence=<A:B> [--kinds= --ligands= --smiles= --modify=])
-//                      [--a3m=<one a protein chain>] [--fold-bundle=<dir>] [--max-msa=16384]
+//                      [--a3m=<one a protein chain>] [--weights=<dir>] [--max-msa=16384]
 #pragma once
 #include <cmath>
 #include <cstdlib>
@@ -17,15 +17,18 @@
 #include <vector>
 
 #include "af3_export.h"
+#include "checkpoint.h"
+#include "weights_dir.h"
 #include "jsmath.h"
 #include "pdb.h"
 
 namespace lf {
 
-struct Esmfold2Export { Entries entries; std::string pdb, components; std::vector<std::string> said; };
+struct Esmfold2Export { Entries entries; std::string pdb, components; std::vector<std::string> said;
+                        std::vector<std::string> chainIds; };   // (chain_ids.txt: af3_export.h's)
 
-// Structural topology includes implicit peptide links. Only known single C-N
-// links between adjacent standard residues are implicit; public JSON bonds are
+// Structural topology includes implicit polymer links. Only known single C-N
+// or O3'-P links between adjacent standard residues are implicit; public JSON bonds are
 // added covalent restraints. JSON endpoints always use sequence positions.
 inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, const Json& raw) {
   const Json& job = raw.isArray() ? raw.a.at(0) : raw;
@@ -33,65 +36,57 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   if (topology && topology->kind != Json::Bool) throw std::runtime_error("_bondsAreTopology must be boolean");
   const bool isTopology = topology && topology->b;
   const Json *pairs = job.get("bondedAtomPairs"), *orders = job.get("bondedAtomOrders"), *types = job.get("bondedAtomTypes");
-  const size_t count = Json::absent(pairs) ? 0 : pairs->a.size();
+  // (a metalc pair is not among the expanded bonds - Expanded::coordinationBonds, which ESMFold2 leaves out as
+  // colabfold-jax's restraint pairs do - so the metadata is read over the others, in order)
+  std::vector<size_t> covalent;
+  for (size_t i = 0; !Json::absent(pairs) && i < pairs->a.size(); ++i)
+    if (Json::absent(types) || jsString(&types->a[i]) != "metalc") covalent.push_back(i);
+  const size_t count = covalent.size();
   if (count > request.bonds.size()) throw std::runtime_error("Topology bond metadata exceeds the expanded bond graph");
   // jobFromJson already validates typed-bond metadata.
-  auto standard = [&](const BondEnd& e) {
-    if (e.asym < 0 || e.asym >= (int)request.chains.size() || request.chainKinds[e.asym] != "protein" ||
-        e.residue < 1 || e.residue > (int)request.chains[e.asym].size()) return false;
-    for (const auto& m : request.modifications) if (m.chain == e.asym && m.position == e.residue) return false;
-    return std::string("ACDEFGHIKLMNPQRSTVWY").find(request.chains[e.asym][e.residue - 1]) != std::string::npos;
+  auto letter = [&](const BondEnd& e) {
+    return e.asym >= 0 && e.asym < (int)request.chains.size() && e.residue >= 1 &&
+           e.residue <= (int)request.chains[e.asym].size() ? request.chains[e.asym][e.residue - 1] : '\0';
+  };
+  auto modified = [&](const BondEnd& e) {
+    for (const auto& m : request.modifications) if (m.chain == e.asym && m.position == e.residue) return true;
+    return false;
   };
   std::vector<DeclaredBond> retained;
   for (size_t i = 0; i < request.bonds.size(); ++i) {
     const auto& bond = request.bonds[i];
     if (i < count) {
-      const std::string kind = Json::absent(types) ? "covale" : jsString(&types->a[i]);
-      if (kind != "covale" && kind != "disulf") throw std::runtime_error("ESMFold2 native export does not support coordination bonds");
-      const bool single = !Json::absent(orders) && jsString(&orders->a[i]) == "sing" && kind == "covale";
-      const auto &a = bond.from.residue < bond.to.residue ? bond.from : bond.to,
-                 &b = bond.from.residue < bond.to.residue ? bond.to : bond.from;
-      if (isTopology && single && standard(a) && standard(b) && a.asym == b.asym && b.residue == a.residue + 1 &&
-          a.hasAtom && b.hasAtom && a.atom == "C" && b.atom == "N") continue;
+      const std::string kind = Json::absent(types) ? "covale" : jsString(&types->a[covalent[i]]);
+      std::string order = Json::absent(orders) ? std::string() : jsString(&orders->a[covalent[i]]);
+      for (auto& c : order) c = (char)std::tolower((unsigned char)c);
+      const bool single = order == "sing" && kind == "covale";
+      const auto &a = bond.from, &b = bond.to;
+      if (isTopology && single && a.asym == b.asym && letter(a) && letter(b) && a.hasAtom && b.hasAtom &&
+          implicitBackboneLink(request.chainKinds[a.asym], letter(a), letter(b), modified(a), modified(b),
+                               a.residue, a.atom, b.residue, b.atom)) continue;
     }
     retained.push_back(bond);
   }
   return retained;
 }
 
-// Match the native loader's findBlob and ef2.cu checkpoint walk selection.
-// The selected checkpoint identifier, including a symlink's resolved target,
-// determines the width; neither the directory name nor a raw cache is needed.
+// The selected checkpoint (checkpoint.h) determines the width; neither the directory name nor a raw cache is needed.
 inline int esmfold2BlobBins(const std::string& dir) {
-  std::vector<std::string> found;
-  if (DIR* d = opendir(dir.c_str())) {
-    while (dirent* e = readdir(d)) {
-      std::string n = e->d_name;
-      if (n.size() > 8 && !n.compare(n.size() - 8, 8, ".bin.zst")) found.push_back(n);
-    }
-    closedir(d);
-  }
-  if (found.size() > 1) {
-    std::ifstream src(dir + "/.source");
-    std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
-    const std::string named = url.substr(url.rfind('/') + 1);
-    for (const std::string& n : found) if (n == named) { found = {n}; break; }
-  }
-  if (found.size() != 1)
-    throw std::runtime_error(dir + " holds " + (found.empty() ? "no *.bin.zst" : "more than one *.bin.zst") +
-                             " and no manifest.json; select one checkpoint with .source");
-  char* real = realpath((dir + "/" + found[0]).c_str(), nullptr);
-  const std::string path = real ? real : dir + "/" + found[0];
-  free(real);
-  std::string base = path.substr(path.rfind('/') + 1);
-  if (base.size() <= 8 || base.compare(base.size() - 8, 8, ".bin.zst"))
-    throw std::runtime_error(path + ": selected ESMFold2 blob target must end in .bin.zst");
-  base.resize(base.size() - 8);  // .bin.zst
-  if (base.size() > 5 && !base.compare(base.size() - 5, 5, ".int8")) base.resize(base.size() - 5);
+  const std::string base = checkpointName(dir);
   if (base == "esmfold2" || base == "esmfold2_1" || base == "esmfold2_fast" || base == "esmfold2_1_fast") return 64;
   if (base == "esmfold2_lm300m" || base == "esmfold2_lm600m") return 128;
   throw std::runtime_error(dir + ": no known ESMFold2 distogram width for " + base +
                            " (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, esmfold2_lm600m, esmfold2_lm300m)");
+}
+
+// The experimental tier (Synthyra/ESMFold2-600 and -300: msa_encoder.enabled false, disable_msa_features true) reads
+// no alignment at all, where the released ESMFold2-Fast reads its profile and ESMFold2 also encodes it. Named by the
+// selected checkpoint; a float32 export (or no --weights) cannot say which it is, and the port refuses there instead
+// (meta/msaFeatures 0 and no MSA encoder against an alignment of more than its query).
+inline std::string esmfold2NoAlignmentCheckpoint(const std::string& weightsDir) {
+  if (weightsDir.empty() || isFloat32Export(weightsDir)) return "";
+  const std::string base = checkpointName(weightsDir);
+  return base == "esmfold2_lm300m" || base == "esmfold2_lm600m" ? base : "";
 }
 
 inline Esmfold2Export exportEsmfold2(const Args& args) {
@@ -105,16 +100,20 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   Expanded request;
   std::vector<DeclaredBond> declaredBonds;
   bool haveJob = false;
+  double jobSeed = -1;       // the job's modelSeeds[0], recorded as job.seed (af3's): the port folds with it unless --seed
+  std::vector<OptText> jobUnpaired, jobPaired;
   if (!args.option("job").empty()) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     const std::string text = readFile(args.option("job"));
     Job job = jobFromJson(text);
+    if (job.hasSeed) jobSeed = job.seed;
     for (auto& note : job.notes) out.said.push_back("job: " + note);
-    // the page's rule (web/app.js): a job's own alignments are AlphaFold 3's - refused, where they had been dropped in
-    // silence (the fold run from each chain's own row); --a3m names an alignment instead
-    if (job.hasAlignments && args.option("a3m").empty())
-      throw std::runtime_error("the job's own alignments are AlphaFold 3's - fold it with cf-af3, or name an alignment with --a3m");
+    if (job.hasAlignments && args.option("a3m").empty()) {
+      jobUnpaired = job.unpaired;
+      jobPaired = job.paired;
+    }
     request = expandEntities(job.entities);
+    out.chainIds = chainIdsByAsym(request);
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
@@ -125,6 +124,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (size_t i = 0; i < request.chainKinds.size(); ++i) kinds += (i ? "," : "") + request.chainKinds[i];
     if (!job.userCcd.empty()) components.addUserCcd(job.userCcd);
   }
+  // an alignment handed to a model that reads none is refused, not dropped: the job's own or --a3m's
+  if (!jobUnpaired.empty() || !args.option("a3m").empty())
+    if (const std::string base = esmfold2NoAlignmentCheckpoint(args.option("weights")); !base.empty())
+      throw std::runtime_error(base + " folds from the sequence alone (it reads no alignment)");
   FeaturiseOptions o;
   if (haveJob) {
     for (auto& l : request.ligands) {
@@ -138,6 +141,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
   for (auto& code : splitNonEmpty(args.option("ligands"), ',')) o.ligands.push_back(components.get(code));
+  appendChainIds(out.chainIds, splitNonEmpty(args.option("ligands"), ',').size() + splitNonEmpty(args.option("smiles"), '|').size());
   {
     std::vector<std::string> seen;
     for (auto& s : splitNonEmpty(args.option("smiles"), '|')) {
@@ -152,18 +156,21 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   if (haveJob) o.bonds = declaredBonds;
+  if (haveJob) o.coordinationBonds = request.coordinationBonds;   // (resolved, refused like a bond, read by no feature)
   // featuriseForEsmfold2: AF3's featuriser with no terminal atoms, symmetric bonds and an atomised residue bonded in
   o.terminalAtoms = 1;
   o.symmetriseBonds = true;
   o.declaredPolymerBonds = 1;        // (esm's compute_token_bonds adds every declared bond, polymer-polymer too)
   o.keepLigandLeavingAtoms = true;   // (featuriseForEsmfold2: an unbonded glycan keeps its O1)
-  o.declaredBondLeavingAtoms = true; // (...and the leaving group at a declared bond goes)
+  o.declaredBondLeavingAtoms = true; // (...and a ligand chain named by a declared bond drops EVERY CCD leaving atom:
+  o.bondedLigandLeavingAll = true;   //  esm prepare_input tokenize_ligand_ccd, has_covalent_bond - CAC keeps AS C1 C2)
   o.modifiedTerminalLast = true;     // (a modified residue's leaving atoms kept only as the chain's last)
-  o.atomizedBackboneBonds = 3;       // (esm links an atomised amino acid to its neighbours, not an atomised nucleotide)
+  o.atomizedBackboneBonds = 3;       // (esm links protein UNK, including plain X, to consecutive neighbours)
   o.esmfold2Conformers = true;      // (every standard residue on biohub's ccd.pkl Computed conformer, raw)
   o.hasUnpairedFrom = false;
-  Batch b = featuriseProtein(sequence, o);
   const auto numbering = readResidueNumbering(args);
+  o.modelResidueNumbers = numbering.model;
+  Batch b = featuriseProtein(sequence, o);
   const int T = b.tokens, dense = b.dense, CLASSES = 33, UNKNOWN = 22;
   const int MOL_PROTEIN = 0, MOL_DNA = 1, MOL_RNA = 2, MOL_NONPOLYMER = 3;
   std::vector<int> molType(T, 0);
@@ -212,7 +219,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
              : esmfold2Aatype(b.aatype[t]);
     residueType[t] = code;
     aatype[(size_t)t * CLASSES + code] = 1;
-    int id = code >= 2 && code <= 21 ? ESM_ID[code] : code == UNKNOWN ? 3 : 24;
+    // Upstream biohub/esm (prepare_input.py:_compute_esm_input_id), Synthyra/FastPLMs
+    // (esmfold2_prepare_input.py), and colabfold-jax all omit UNK from PROTEIN_3TO1 and map
+    // UNK ('X') to token 24 (ESM-C's 'X' / DNA_RNA_LIGAND_INPUT_ID), not 3 (<unk>).
+    int id = code >= 2 && code <= 21 ? ESM_ID[code] : 24;
     inputIds[t] = molType[t] == MOL_PROTEIN && !atomised[t] ? id : 24;
   }
   auto zeroBase = [](const std::vector<int>& v) { std::vector<int> o(v.size()); for (size_t i = 0; i < v.size(); ++i) o[i] = v[i] - 1; return o; };
@@ -225,15 +235,9 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   // the contact rule (contacts.js): per pair, how many distogram bins lie under its threshold
   {
     int bins = 128;
-    std::string bundle = args.option("fold-bundle");
+    std::string bundle = args.option("weights");   // (--fold-bundle=, its old name: weights_dir.h)
     // The native port also validates meta/contactBinsFor against the loaded distogram width.
-    if (!bundle.empty() && !std::ifstream(bundle + "/manifest.json")) bins = esmfold2BlobBins(bundle);
-    else if (!bundle.empty()) {
-      Json m = parseJson(readFile(bundle + "/manifest.json"));
-      const Json* trunk = m.get("trunk");
-      const Json* d = trunk ? trunk->get("distogramBins") : nullptr;
-      bins = d && !d->isNull() ? (int)d->n : 128;
-    }
+    if (!bundle.empty() && !isFloat32Export(bundle)) bins = esmfold2BlobBins(bundle);
     if (bins != 128 && bins != 64) throw std::runtime_error("a " + std::to_string(bins) + "-bin distogram: only 128 (2-52) and 64 (AF3's) are known");
     auto klass = [&](int t) {
       if (molType[t] == MOL_NONPOLYMER) return 1;
@@ -281,7 +285,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     E.i("contact_bins", counts);
     E.m("meta/contactBinsFor", bins);
   }
-  // representativeAtoms: CB (else CA) for a residue, C4 / C2 for a base, else the token's first atom
+  // esm compute_representative_atoms: a missing base atom falls back to C1', then the first valid atom.
   {
     auto named = [&](int atom, const std::string& want) {
       for (int i = 0; i < 4; ++i) {
@@ -290,19 +294,24 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       }
       return true;
     };
-    std::vector<int> alpha(T, -1), beta(T, -1), baseAtom(T, -1), first(T, -1), rep(T);
+    std::vector<int> preferred(T, -1), alternate(T, -1), first(T, -1), rep(T);
     for (int atom = 0; atom < atoms; ++atom) {
       if (mask[atom] == 0) continue;
       int t = atomToToken[atom];
       if (first[t] < 0) first[t] = atom;
-      if (named(atom, "CA")) alpha[t] = atom;
-      if (named(atom, "CB")) beta[t] = atom;
-      int rt = residueType[t];
-      if (named(atom, (rt == 23 || rt == 24 || rt == 28 || rt == 29) ? "C4" : "C2")) baseAtom[t] = atom;
+      if (molType[t] == MOL_PROTEIN) {
+        if (named(atom, "CB")) preferred[t] = atom;
+        if (named(atom, "CA")) alternate[t] = atom;
+      } else if (molType[t] == MOL_DNA || molType[t] == MOL_RNA) {
+        if (named(atom, "C1'")) alternate[t] = atom;
+        const int rt = residueType[t];
+        if (rt == 27 || rt == 32) continue;  // N and DN use C1' directly
+        const bool purine = rt == 23 || rt == 24 || rt == 28 || rt == 29;
+        if (named(atom, purine ? "C4" : "C2")) preferred[t] = atom;
+      }
     }
     for (int t = 0; t < T; ++t) {
-      bool nucleic = molType[t] == MOL_DNA || molType[t] == MOL_RNA;
-      int pick = nucleic ? baseAtom[t] : (beta[t] >= 0 ? beta[t] : alpha[t]);
+      const int pick = preferred[t] >= 0 ? preferred[t] : alternate[t];
       rep[t] = pick >= 0 ? pick : std::max(0, first[t]);
     }
     E.i("distogram_atom_idx", rep);
@@ -358,13 +367,36 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     std::map<int, Msa> chainMsa;
     size_t proteinAt = 0;
     for (size_t c = 0; c < chainSeqs.size(); ++c) {
-      if (c < chainKinds.size() && chainKinds[c] != "protein") continue;
+      const bool hasJobPaired = c < jobPaired.size() && jobPaired[c].present && !jobPaired[c].text.empty();
+      const bool hasJobUnpaired = c < jobUnpaired.size() && jobUnpaired[c].present && !jobUnpaired[c].text.empty();
+      if (c < chainKinds.size() && chainKinds[c] != "protein") {
+        if (hasJobPaired || hasJobUnpaired)
+          throw std::runtime_error("ESMFold2 has no encoder for supplied " + upper(chainKinds[c]) + " MSA");
+        continue;
+      }
       std::string path = proteinAt < a3ms.size() ? a3ms[proteinAt] : "";
       ++proteinAt;
       Msa m;
-      const size_t twin = std::find(chainSeqs.begin(), chainSeqs.end(), chainSeqs[c]) - chainSeqs.begin();
+      size_t twin = c;
+      for (size_t i = 0; i < c; ++i)
+        if ((i >= chainKinds.size() || chainKinds[i] == "protein") && chainSeqs[i] == chainSeqs[c]) { twin = i; break; }
+      const int twinAsym = twin < c && twin < firstToken.size() ? firstToken[twin].first : -1;
       if (!path.empty()) m = parse(readFile(path));
-      else if (proteinAt > a3ms.size() && chainMsa.count((int)twin)) m = chainMsa[(int)twin];   // (esm gives every copy its entry's)
+      else if (hasJobPaired || hasJobUnpaired) {
+        if (hasJobPaired) m = parse(jobPaired[c].text);
+        if (hasJobUnpaired) {
+          Msa u = parse(jobUnpaired[c].text);
+          if (m.rows.empty()) m = std::move(u);
+          else {
+            const size_t start = (!u.rows.empty() && u.rows[0] == m.rows[0]) ? 1 : 0;
+            for (size_t r = start; r < u.rows.size(); ++r) {
+              m.rows.push_back(std::move(u.rows[r]));
+              m.dels.push_back(std::move(u.dels[r]));
+            }
+          }
+        }
+      } else if (!args.option("a3m").empty() && proteinAt > a3ms.size() && twinAsym >= 0 && chainMsa.count(twinAsym))
+        m = chainMsa[twinAsym];   // (esm gives every copy its entry's)
       else {
         std::vector<int> r;
         for (char ch : chainSeqs[c]) r.push_back(code(ch));
@@ -457,6 +489,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       for (int t = 0; t < T; ++t) if (tokenToRow[t] >= 0) tokenToRow[t] = positionOfRow[tokenToRow[t]];
     }
     E.i("lm/ids", ids); E.i("lm/sequence_id", sequenceId); E.i("lm/token_to_row", tokenToRow);
+    if (jobSeed >= 0) E.m("job.seed", jobSeed);
     E.m("meta/tokens", T); E.m("meta/atoms", atoms); E.m("meta/lm_rows", (double)ids.size()); E.m("meta/classes", CLASSES);
     out.said.push_back(std::to_string(T) + " tokens, " + std::to_string(atoms) + " atoms (" + std::to_string(live) + " live), "
                        + std::to_string(ids.size()) + " tower rows -> " + args.positional);
@@ -471,7 +504,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       positions[(size_t)slot * 3 + 1] = (float)(atom % 1000);
     }
     applyOutputResidueNumbering(b, request, numbering.output);
-    out.pdb = pdbText(b, positions, haveJob ? &request.bonds : nullptr);   // (export_input.mjs passes the job's bonds)
+    out.pdb = pdbText(b, positions, haveJob ? &request.bonds : nullptr, &out.chainIds);   // (export_input.mjs passes the job's bonds)
   }
   for (auto& sp : b.ligandSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   for (auto& sp : b.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";

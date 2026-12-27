@@ -6,15 +6,19 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <set>
+#include <sstream>
 #include <memory>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "ccd.h"
@@ -58,12 +62,15 @@ struct TemplateResidue {
 struct TemplateStructure {
   bool hasChain = false; std::string chain; std::vector<TemplateResidue> residues; std::string sequence;
   int counted = 0;                      // an mmCIF that lists no sequence: how many residues its chain has (else 0)
+  bool hasFullSequence = false;         // policy.boltzOffsets: the chain's full sequence (SEQRES, _entity_poly_seq)
+  std::vector<std::string> fullSequence;
 };
 
 // a template's policy (template-input.js, dialect.js templatePolicyFor): how a modified residue reads - 0 its parent
 // (AF3), 1 an UNK holding its N ("unk_n"), 2 the hit dropped ("drop_hit"), 3 an UNK holding N/CA/C/CB ("unk_restype")
 // - and each residue's first altloc where altlocFirst
-struct TemplatePolicy { int modified = 0; bool altlocFirst = false; bool arginines = true; bool seqres = false; };
+// - and boltzOffsets: Boltz-2's own alignment of the template to its query (boltzTemplateMap)
+struct TemplatePolicy { int modified = 0; bool altlocFirst = false; bool arginines = true; bool seqres = false; bool boltzOffsets = false; };
 inline bool isStandardAmino(const std::string& name) {
   static const std::set<std::string> s = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU",
                                           "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
@@ -105,22 +112,20 @@ inline std::map<std::string, std::string> chosenAltLocs(const std::vector<AltAto
     for (auto& a : atoms) if (!a.altLoc.empty() && !chosen.count(a.key)) chosen[a.key] = a.altLoc;
     return chosen;
   }
-  std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::array<double, 2>>>>> totals;
+  std::unordered_map<std::string, std::vector<std::pair<std::string, std::array<double, 2>>>> totals;
   for (auto& a : atoms) {
     if (a.altLoc.empty()) continue;
-    auto t = std::find_if(totals.begin(), totals.end(), [&](auto& e) { return e.first == a.key; });
-    if (t == totals.end()) { totals.push_back({a.key, {}}); t = totals.end() - 1; }
-    auto p = std::find_if(t->second.begin(), t->second.end(), [&](auto& e) { return e.first == a.altLoc; });
-    if (p == t->second.end()) t->second.push_back({a.altLoc, {a.occupancy, 1}});
+    auto& per = totals[a.key];
+    auto p = std::find_if(per.begin(), per.end(), [&](auto& e) { return e.first == a.altLoc; });
+    if (p == per.end()) per.push_back({a.altLoc, {a.occupancy, 1}});
     else { p->second[0] = p->second[0] + a.occupancy; p->second[1] += 1; }
   }
   std::map<std::string, std::string> chosen;
   for (auto& [key, per] : totals) {
-    auto sorted = per;
-    std::stable_sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    std::stable_sort(per.begin(), per.end(), [](auto& a, auto& b) { return a.first < b.first; });
     std::string best;
     double bestOccupancy = -INFINITY;
-    for (auto& [alt, sc] : sorted) if (sc[0] / sc[1] > bestOccupancy) { best = alt; bestOccupancy = sc[0] / sc[1]; }
+    for (auto& [alt, sc] : per) if (sc[0] / sc[1] > bestOccupancy) { best = alt; bestOccupancy = sc[0] / sc[1]; }
     chosen[key] = best;
   }
   return chosen;
@@ -200,84 +205,278 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
   return s;
 }
 
-// cpu/design/mpnn/pdb.js parseCIFAtoms: the first _atom_site loop's first model
-struct CifAtom { bool hetero; std::string name, altLoc, resName, chain; double resSeq, labelSeq; std::string iCode; double x, y, z, occupancy; std::string entity; };
-inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
-  std::vector<std::string> lines;
-  { size_t s = 0, e; while ((e = text.find('\n', s)) != std::string::npos) { lines.push_back(text.substr(s, e - s)); s = e + 1; } lines.push_back(text.substr(s)); }
-  std::vector<CifAtom> atoms;
-  static const std::regex TOKEN(R"('[^']*'|"[^"]*"|\S+)");
+namespace cif_detail {
+inline bool ciStartsWith(std::string_view s, std::string_view pfx) {
+  if (s.size() < pfx.size()) return false;
+  for (size_t i = 0; i < pfx.size(); ++i)
+    if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)pfx[i])) return false;
+  return true;
+}
+inline bool ciEq(std::string_view s, std::string_view rhs) {
+  return s.size() == rhs.size() && ciStartsWith(s, rhs);
+}
+inline std::string_view trimView(std::string_view s) {
+  size_t a = 0, b = s.size();
+  while (a < b && std::isspace((unsigned char)s[a])) ++a;
+  while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+  return s.substr(a, b - a);
+}
+inline std::string_view nextRawLine(std::string_view text, size_t& pos) {
+  const size_t n = text.size();
+  size_t e = text.find('\n', pos);
+  if (e == std::string_view::npos) e = n;
+  std::string_view line = text.substr(pos, e - pos);
+  pos = e < n ? e + 1 : n + 1;
+  return line;
+}
+inline std::string_view nextLine(std::string_view text, size_t& pos) {
+  return trimView(nextRawLine(text, pos));
+}
+// Advance past a CIF 1.1 semicolon-delimited text field (§17-18) whose opening column-1 ';' line was just consumed.
+inline void skipTextField(std::string_view text, size_t& pos) {
+  const size_t n = text.size();
+  while (pos <= n) {
+    std::string_view raw = nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') break;
+  }
+}
+// The data_ block containing the first _atom_site loop (or all of text when there is no data_ header).
+inline std::string_view firstAtomSiteBlock(std::string_view text) {
+  const size_t n = text.size();
+  size_t pos = 0;
+  size_t blockStart = 0;
+  bool foundAtomSite = false;
+  while (pos <= n) {
+    const size_t lineStart = pos;
+    std::string_view raw = nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { skipTextField(text, pos); continue; }
+    std::string_view line = trimView(raw);
+    if (ciStartsWith(line, "data_")) {
+      if (foundAtomSite) return text.substr(blockStart, lineStart - blockStart);
+      blockStart = lineStart;
+      continue;
+    }
+    if (foundAtomSite || !ciEq(line, "loop_")) continue;
+    bool firstCol = true;
+    while (pos <= n) {
+      const size_t saved = pos;
+      std::string_view hr = nextRawLine(text, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = trimView(hr);
+      if (h.empty() || h[0] != '_') { pos = saved; break; }
+      if (firstCol) {
+        firstCol = false;
+        size_t sp = 0;
+        while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+        if (h.substr(0, sp).compare(0, 11, "_atom_site.") == 0) foundAtomSite = true;
+      }
+    }
+  }
+  return foundAtomSite ? text.substr(blockStart) : text;
+}
+inline bool isLoopTerminator(std::string_view line) {
+  return line.empty() || line[0] == '#' || line[0] == '_' ||
+         ciStartsWith(line, "loop_") || ciStartsWith(line, "data_") ||
+         ciStartsWith(line, "stop_") || ciStartsWith(line, "global_") ||
+         ciStartsWith(line, "save_");
+}
+// Tokenize one mmCIF row: a quoted value ends at the matching quote followed by whitespace or EOL
+// so quoted names with embedded primes (e.g. 'C1'') stay intact; unquoted tokens keep their primes.
+inline void splitFields(std::string_view line, std::vector<std::string_view>& out) {
+  out.clear();
+  size_t i = 0, n = line.size();
+  while (i < n) {
+    unsigned char c = (unsigned char)line[i];
+    if (std::isspace(c)) { ++i; continue; }
+    if (c == '\'' || c == '"') {
+      size_t close = line.find((char)c, i + 1);
+      while (close != std::string_view::npos && close + 1 < n && !std::isspace((unsigned char)line[close + 1]))
+        close = line.find((char)c, close + 1);
+      if (close != std::string_view::npos) {
+        out.push_back(line.substr(i + 1, close - i - 1));
+        i = close + 1;
+        continue;
+      }
+    }
+    size_t j = i;
+    while (j < n && !std::isspace((unsigned char)line[j])) ++j;
+    out.push_back(line.substr(i, j - i));
+    i = j;
+  }
+}
+// Fast zero-alloc decimal float matching jsParseFloat semantics exactly on fallback.
+inline double parseFloat(std::string_view sv) {
+  if (sv.empty() || sv == "?" || sv == ".") return NAN;
+  if (sv.size() < 64) {
+    bool simple = true, anyDigit = false;
+    size_t i = (sv[0] == '+' || sv[0] == '-') ? 1 : 0;
+    for (; i < sv.size(); ++i) {
+      unsigned char c = (unsigned char)sv[i];
+      if (c >= '0' && c <= '9') { anyDigit = true; continue; }
+      if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') continue;
+      simple = false;
+      break;
+    }
+    if (simple && anyDigit) {
+      char buf[64];
+      std::memcpy(buf, sv.data(), sv.size());
+      buf[sv.size()] = '\0';
+      char* end = nullptr;
+      double v = std::strtod(buf, &end);
+      if (end == buf + sv.size()) return v;
+    }
+  }
+  return jsParseFloat(std::string(sv));
+}
+// Fast zero-alloc integer parser matching jsParseInt semantics exactly (exact <= 15 digits).
+inline double parseInt(std::string_view sv) {
+  if (sv.empty() || sv == "?" || sv == ".") return NAN;
   size_t i = 0;
-  while (i < lines.size()) {
-    if (trimWs(lines[i]) != "loop_") { ++i; continue; }
-    size_t j = i + 1;
-    std::vector<std::string> columns;
-    while (j < lines.size() && trimWs(lines[j]).compare(0, 1, "_") == 0) {
-      std::string t = trimWs(lines[j]);
-      columns.push_back(t.substr(0, t.find_first_of(" \t\r\n\f\v")));
-      ++j;
+  bool neg = false;
+  if (sv[i] == '+' || sv[i] == '-') { neg = sv[i] == '-'; ++i; }
+  size_t start = i;
+  int64_t val = 0;
+  while (i < sv.size() && (unsigned char)(sv[i] - '0') < 10) {
+    if (i - start >= 15) return jsParseInt(std::string(sv));
+    val = val * 10 + (sv[i] - '0');
+    ++i;
+  }
+  if (i == start) return NAN;
+  return neg ? -(double)val : (double)val;
+}
+}  // namespace cif_detail
+
+// cpu/design/mpnn/pdb.js parseCIFAtoms: the first _atom_site loop's first model
+struct CifAtom {
+  bool hetero;
+  std::string name, altLoc, resName, chain, labelChain, entity, number, key;
+  double labelSeq, x, y, z, occupancy;
+};
+inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
+  std::vector<CifAtom> atoms;
+  const size_t n = text.size();
+  size_t pos = 0;
+  std::vector<std::string_view> row;
+  row.reserve(32);
+  while (pos <= n) {
+    std::string_view raw = cif_detail::nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { cif_detail::skipTextField(text, pos); continue; }
+    std::string_view t = cif_detail::trimView(raw);
+    if (!cif_detail::ciEq(t, "loop_")) continue;
+    std::vector<std::string_view> columns;
+    while (pos <= n) {
+      size_t saved = pos;
+      std::string_view hr = cif_detail::nextRawLine(text, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = cif_detail::trimView(hr);
+      if (h.empty() || h[0] != '_') { pos = saved; break; }
+      size_t sp = 0;
+      while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+      columns.push_back(h.substr(0, sp));
     }
-    if (columns.empty() || columns[0].compare(0, 11, "_atom_site.") != 0) { i = j; continue; }
-    std::map<std::string, size_t> col;
-    for (size_t k = 0; k < columns.size(); ++k) {
-      std::string c = columns[k];
-      size_t at = c.find("_atom_site.");
-      if (at != std::string::npos) c.erase(at, 11);
-      col[c] = k;
-    }
+    if (columns.empty() || columns[0].compare(0, 11, "_atom_site.") != 0) continue;
+    auto findCol = [&](std::string_view suffix) -> int {
+      for (size_t k = 0; k < columns.size(); ++k) {
+        std::string_view c = columns[k];
+        size_t at = c.find("_atom_site.");
+        if (at != std::string_view::npos && c.substr(at + 11) == suffix) return (int)k;
+      }
+      return -1;
+    };
+    const int cModel = findCol("pdbx_PDB_model_num");
+    const int cIns = findCol("pdbx_PDB_ins_code");
+    const int cAlt = findCol("label_alt_id");
+    const int cGroup = findCol("group_PDB");
+    const int cAuthAtom = findCol("auth_atom_id");
+    const int cLabelAtom = findCol("label_atom_id");
+    const int cAuthComp = findCol("auth_comp_id");
+    const int cLabelComp = findCol("label_comp_id");
+    const int cAuthAsym = findCol("auth_asym_id");
+    const int cLabelAsym = findCol("label_asym_id");
+    const int cEntity = findCol("label_entity_id");
+    const int cLabelSeq = findCol("label_seq_id");
+    const int cAuthSeq = findCol("auth_seq_id");
+    const int cX = findCol("Cartn_x");
+    const int cY = findCol("Cartn_y");
+    const int cZ = findCol("Cartn_z");
+    const int cOcc = findCol("occupancy");
+    const size_t ncols = columns.size();
     bool haveFirst = false;
     std::string firstModel;
-    for (; j < lines.size(); ++j) {
-      std::string line = trimWs(lines[j]);
-      if (line.empty() || line[0] == '#' || line.compare(0, 5, "loop_") == 0) break;
-      std::vector<std::string> row;
-      for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it) {
-        std::string t = it->str();
-        if (!t.empty() && (t[0] == '\'' || t[0] == '"')) t.erase(0, 1);
-        if (!t.empty() && (t.back() == '\'' || t.back() == '"')) t.pop_back();
-        row.push_back(t);
-      }
-      if (row.empty() || row.size() < columns.size()) continue;
-      auto pick = [&](const std::string& key, const std::string& fallback) { auto it = col.find(key); return it == col.end() ? fallback : row[it->second]; };
-      std::string model = pick("pdbx_PDB_model_num", "1");
-      if (!haveFirst) { firstModel = model; haveFirst = true; }
+    while (pos <= n) {
+      std::string_view line = cif_detail::nextLine(text, pos);
+      if (cif_detail::isLoopTerminator(line)) break;
+      cif_detail::splitFields(line, row);
+      if (row.empty() || row.size() < ncols) continue;
+      auto pick = [&](int col, std::string_view fb) -> std::string_view { return col < 0 ? fb : row[col]; };
+      std::string_view model = pick(cModel, "1");
+      if (!haveFirst) { firstModel.assign(model); haveFirst = true; }
       if (model != firstModel) break;
       CifAtom a;
-      std::string iCode = pick("pdbx_PDB_ins_code", ""), altLoc = pick("label_alt_id", "");
-      a.hetero = pick("group_PDB", "ATOM") == "HETATM";
-      a.name = pick("auth_atom_id", pick("label_atom_id", ""));
-      a.altLoc = altLoc == "." || altLoc == "?" ? "" : altLoc;
-      a.resName = upper(pick("auth_comp_id", pick("label_comp_id", "")));
-      a.chain = pick("auth_asym_id", pick("label_asym_id", "A"));
-      a.resSeq = jsParseInt(pick("auth_seq_id", pick("label_seq_id", "0")));
-      a.labelSeq = jsParseInt(pick("label_seq_id", "."));
-      a.entity = pick("label_entity_id", "");
-      a.iCode = iCode == "." || iCode == "?" ? "" : iCode;
-      a.x = jsParseFloat(pick("Cartn_x", "0")); a.y = jsParseFloat(pick("Cartn_y", "0")); a.z = jsParseFloat(pick("Cartn_z", "0"));
-      double occ = jsParseFloat(pick("occupancy", "1"));
+      std::string_view iCode = pick(cIns, "");
+      if (iCode == "." || iCode == "?") iCode = "";
+      std::string_view altLoc = pick(cAlt, "");
+      a.hetero = pick(cGroup, "ATOM") == "HETATM";
+      a.name.assign(pick(cAuthAtom, pick(cLabelAtom, "")));
+      if (altLoc != "." && altLoc != "?") a.altLoc.assign(altLoc);
+      std::string_view comp = pick(cAuthComp, pick(cLabelComp, ""));
+      a.resName.assign(comp);
+      for (char& ch : a.resName) ch = (char)std::toupper((unsigned char)ch);
+      std::string_view ch = pick(cAuthAsym, pick(cLabelAsym, "A"));
+      std::string_view lch = pick(cLabelAsym, ch);
+      a.chain.assign(ch);
+      a.labelChain.assign(lch);
+      a.entity.assign(pick(cEntity, ""));
+      std::string_view label = pick(cLabelSeq, ".");
+      std::string_view auth = pick(cAuthSeq, label);
+      a.number.reserve(auth.size() + iCode.size());
+      a.number.assign(auth);
+      a.number.append(iCode);
+      a.labelSeq = cif_detail::parseInt(label);
+      // A label position is local to its label chain. Without it, keep the full author id
+      // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
+      if (label.empty() || label == "." || label == "?") {
+        a.key.reserve(1 + auth.size() + 1 + iCode.size());
+        a.key.push_back('A'); a.key.append(auth); a.key.push_back('\0'); a.key.append(iCode);
+      } else {
+        a.key.reserve(1 + lch.size() + 1 + label.size());
+        a.key.push_back('L'); a.key.append(lch); a.key.push_back('\0'); a.key.append(label);
+      }
+      a.x = cif_detail::parseFloat(pick(cX, "?"));
+      a.y = cif_detail::parseFloat(pick(cY, "?"));
+      a.z = cif_detail::parseFloat(pick(cZ, "?"));
+      double occ = cif_detail::parseFloat(pick(cOcc, "1"));
       a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
-      atoms.push_back(a);
+      atoms.push_back(std::move(a));
     }
-    i = j;
+    return atoms;
   }
   return atoms;
 }
 
 // _entity_poly_seq: an entity's whole sequence, unresolved residues included - {entity: [(num, mon_id)]}, the first
 // monomer where a position is heterogeneous (AF3's template reader takes the full sequence, not only the resolved atoms)
-inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifPolySeq(const std::string& text) {
+inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifPolySeq(std::string_view text) {
   std::map<std::string, std::vector<std::pair<int, std::string>>> out;
-  std::vector<std::string> lines;
-  { size_t s = 0, e; while ((e = text.find('\n', s)) != std::string::npos) { lines.push_back(text.substr(s, e - s)); s = e + 1; } lines.push_back(text.substr(s)); }
-  static const std::regex TOKEN(R"('[^']*'|"[^"]*"|\S+)");
-  for (size_t i = 0; i < lines.size(); ++i) {
-    if (trimWs(lines[i]) != "loop_") continue;
-    size_t j = i + 1;
-    std::vector<std::string> columns;
-    while (j < lines.size() && trimWs(lines[j]).compare(0, 1, "_") == 0) {
-      std::string t = trimWs(lines[j]);
-      columns.push_back(t.substr(0, t.find_first_of(" \t\r\n\f\v")));
-      ++j;
+  const size_t n = text.size();
+  size_t pos = 0;
+  std::vector<std::string_view> row;
+  row.reserve(8);
+  while (pos <= n) {
+    std::string_view raw = cif_detail::nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { cif_detail::skipTextField(text, pos); continue; }
+    std::string_view t = cif_detail::trimView(raw);
+    if (!cif_detail::ciEq(t, "loop_")) continue;
+    std::vector<std::string_view> columns;
+    while (pos <= n) {
+      size_t saved = pos;
+      std::string_view hr = cif_detail::nextRawLine(text, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = cif_detail::trimView(hr);
+      if (h.empty() || h[0] != '_') { pos = saved; break; }
+      size_t sp = 0;
+      while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+      columns.push_back(h.substr(0, sp));
     }
     if (columns.empty() || columns[0].compare(0, 17, "_entity_poly_seq.") != 0) continue;
     int ce = -1, cn = -1, cm = -1;
@@ -288,73 +487,104 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
     }
     if (ce < 0 || cn < 0 || cm < 0) continue;
     std::set<std::pair<std::string, int>> seen;
-    for (; j < lines.size(); ++j) {
-      std::string line = trimWs(lines[j]);
-      if (line.empty() || line[0] == '#' || line[0] == '_' || line.compare(0, 5, "loop_") == 0) break;
-      std::vector<std::string> row;
-      for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it) row.push_back(it->str());
+    while (pos <= n) {
+      std::string_view line = cif_detail::nextLine(text, pos);
+      if (cif_detail::isLoopTerminator(line)) break;
+      cif_detail::splitFields(line, row);
       if (row.size() < columns.size()) continue;
-      int num = (int)jsParseInt(row[cn]);
-      if (!seen.insert({row[ce], num}).second) continue;
-      out[row[ce]].push_back({num, upper(row[cm])});
+      const double raw = cif_detail::parseInt(row[cn]);
+      if (!std::isfinite(raw) || raw < 1 || raw > INT_MAX) continue;
+      const int num = (int)raw;
+      std::string entity(row[ce]);
+      if (!seen.insert({entity, num}).second) continue;
+      std::string mon(row[cm]);
+      for (char& ch : mon) ch = (char)std::toupper((unsigned char)ch);
+      out[std::move(entity)].emplace_back(num, std::move(mon));
     }
-    i = j - 1;
   }
   return out;
 }
 
 inline TemplateStructure residuesFromCif(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
   std::vector<CifAtom> atoms;
-  auto labelled = [](const CifAtom& a) { return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq; };
+  auto labelled = [](const CifAtom& a) {
+    return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq && std::fabs(a.labelSeq) < INT_MAX;
+  };
+  const std::string_view block = cif_detail::firstAtomSiteBlock(text);
   std::vector<CifAtom> parsed = parseCifAtoms(text);
-  // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i)
-  std::map<std::string, std::map<std::pair<double, std::string>, int>> rank;
-  if (text.find("_entity_poly_seq.") == std::string::npos && text.find("_pdbx_poly_seq_scheme.") == std::string::npos)
+  // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i.
+  // Every residue the file lists counts, before the filter below: AlphaFold 3 reads an ACE cap as the chain's residue 0, 'X')
+  std::map<std::string, std::map<std::string, int>> rank;
+  if (block.find("_entity_poly_seq.") == std::string_view::npos &&
+      block.find("_pdbx_poly_seq_scheme.") == std::string_view::npos)
     for (auto& a : parsed)
-      if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.insert({{a.labelSeq, a.iCode}, (int)r.size() + 1}).first->second; }
+      if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.emplace(a.key, (int)r.size() + 1).first->second; }
   // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every
   // atom present and occupancy is only recorded beside it (structure.py to_res_arrays). Occupancy only chooses between
   // alternate locations below. colabfold-cpp#3: a template whose atoms were all 0.00 aborted the whole job.)
+  // A present atom needs three coordinates that stay finite in the float template slot.
   for (auto& a : parsed)
-    if ((!a.hetero || a.resName == "MSE" || (keepsHetero(a.resName) && labelled(a))) && std::isfinite(a.x))
-      atoms.push_back(a);
+    if ((!a.hetero || a.resName == "MSE" || (keepsHetero(a.resName) && labelled(a)))
+        && std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)
+        && std::isfinite((float)a.x) && std::isfinite((float)a.y) && std::isfinite((float)a.z))
+      atoms.push_back(std::move(a));
   TemplateStructure s;
   bool hasWanted = chain != nullptr || !atoms.empty();
   std::string wanted = chain ? *chain : (atoms.empty() ? "" : atoms[0].chain);
   s.counted = (int)rank[wanted].size();
-  auto keyOf = [](const CifAtom& a) { return jsNumber(a.resSeq) + a.iCode; };
   std::vector<AltAtom> alts;
-  for (auto& a : atoms) if (hasWanted && a.chain == wanted) alts.push_back({keyOf(a), a.altLoc, a.occupancy});
+  for (auto& a : atoms) if (a.chain == wanted) alts.push_back({a.key, a.altLoc, a.occupancy});
   auto keep = chosenAltLocs(alts, policy.altlocFirst);
+  std::map<std::string, size_t> index;
+  struct Part { std::string chain, entity; std::vector<size_t> residues; };
+  std::vector<Part> parts;
   for (auto& a : atoms) {
-    if (!hasWanted || a.chain != wanted) continue;
-    if (!a.altLoc.empty()) { auto k = keep.find(keyOf(a)); if (k == keep.end() || k->second != a.altLoc) continue; }
-    std::string number = keyOf(a);
-    auto r = std::find_if(s.residues.begin(), s.residues.end(), [&](const TemplateResidue& x) { return x.number == number; });
-    if (r == s.residues.end()) {
+    if (a.chain != wanted) continue;
+    if (!a.altLoc.empty()) { auto k = keep.find(a.key); if (k == keep.end() || k->second != a.altLoc) continue; }
+    auto [it, inserted] = index.emplace(a.key, s.residues.size());
+    if (inserted) {
       TemplateResidue nr;
-      nr.number = number;
-      nr.hasLabel = std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq; nr.labelSeq = nr.hasLabel ? (int)a.labelSeq : 0;
+      nr.number = a.number;
+      nr.hasLabel = labelled(a); nr.labelSeq = nr.hasLabel ? (int)a.labelSeq : 0;
       nr.code = residueCode(a.resName);
       nr.resName = a.resName;
       s.residues.push_back(nr);
-      r = s.residues.end() - 1;
+      auto part = std::find_if(parts.begin(), parts.end(), [&](const Part& p) { return p.chain == a.labelChain; });
+      if (part == parts.end()) { parts.push_back({a.labelChain, a.entity, {}}); part = parts.end() - 1; }
+      part->residues.push_back(it->second);
     }
-    if (!r->atom(a.name)) r->atoms.push_back({a.name, {a.x, a.y, a.z}});
+    auto& r = s.residues[it->second];
+    if (!r.atom(a.name)) r.atoms.push_back({a.name, {a.x, a.y, a.z}});
   }
   for (auto& r : s.residues) finishResidue(r, policy.arginines);
-  // (AF3: the chain's unresolved residues too, from its entity's _entity_poly_seq - each with its restype and no atoms,
-  // numbered by label_seq_id so a job's templateIndices reach it; the resolved residues keep their order)
-  if (policy.seqres && !s.residues.empty()
-      && std::all_of(s.residues.begin(), s.residues.end(), [](const TemplateResidue& r) { return r.hasLabel; })) {
-    std::string entity;
-    for (auto& a : atoms) if (hasWanted && a.chain == wanted && !a.entity.empty()) { entity = a.entity; break; }
-    auto seq = parseCifPolySeq(text);
-    auto it = seq.find(entity);
-    if (!entity.empty() && it != seq.end()) {
+  // templateIndices address one author chain. If it spans several label chains, append
+  // their sequences in encounter order so a second label 1 cannot overwrite the first.
+  const bool expand = policy.seqres && std::all_of(s.residues.begin(), s.residues.end(),
+                                                   [](const TemplateResidue& r) { return r.hasLabel; });
+  if (!s.counted && !parts.empty() && (expand || policy.boltzOffsets || parts.size() > 1)) {
+    auto seq = parseCifPolySeq(block);
+    std::vector<std::pair<int, std::string>> full;
+    int offset = 0;
+    for (const auto& part : parts) {
+      int end = offset;
+      auto position = [&](int num) {
+        if (num > INT_MAX - offset) throw std::runtime_error("template residue index out of range");
+        end = std::max(end, offset + num);
+        return offset + num;
+      };
+      for (size_t i : part.residues) {
+        auto& r = s.residues[i];
+        if (r.hasLabel) r.labelSeq = position(r.labelSeq);
+      }
+      if (!part.entity.empty())
+        for (const auto& [num, mon] : seq[part.entity]) full.emplace_back(position(num), mon);
+      offset = end;
+    }
+    // AF3 keeps unresolved positions with their restype and no atoms.
+    if (expand && !full.empty()) {
       std::set<int> have;
       for (auto& r : s.residues) have.insert(r.labelSeq);
-      for (auto& [num, mon] : it->second) {
+      for (auto& [num, mon] : full) {
         if (have.count(num)) continue;
         TemplateResidue nr;
         nr.number = "seqres:" + std::to_string(num);
@@ -364,6 +594,11 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
       }
       std::stable_sort(s.residues.begin(), s.residues.end(),
                        [](const TemplateResidue& a, const TemplateResidue& b) { return a.labelSeq < b.labelSeq; });
+    }
+    // Boltz-2 aligns the resolved residues to the full sequence in boltzTemplateMap.
+    if (policy.boltzOffsets && !full.empty()) {
+      s.hasFullSequence = true;
+      for (const auto& mon : full) s.fullSequence.push_back(mon.second);
     }
   }
   s.hasChain = hasWanted;
@@ -427,6 +662,186 @@ inline std::vector<std::pair<int, int>> alignPositions(const std::string& a, con
   return pairs;
 }
 
+// Biopython 1.84's PairwiseAligner(scoring="blastp") substitution matrix - BLOSUM62 over its alphabet, the 26 letters
+// and "*" - which Boltz-2's get_local_alignments scores with (align.js BLASTP_MATRIX)
+inline std::vector<int> blastpCodes(const std::string& s, const char* what) {
+  static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ*";
+  std::vector<int> codes(s.size());
+  for (size_t k = 0; k < s.size(); ++k) {
+    size_t c = alphabet.find(s[k]);
+    if (c == std::string::npos)
+      throw std::runtime_error(std::string(what) + " has \"" + s[k] + "\" at " + std::to_string(k + 1) + ", outside Boltz-2's BLASTP alphabet");
+    codes[k] = (int)c;
+  }
+  return codes;
+}
+// Where each optimal local alignment of query against template starts, in the order Boltz-2 2.2.1 reads them: its
+// get_local_alignments (boltz/data/parse/schema.py) iterates Biopython's PairwiseAligner - scoring "blastp", mode
+// "local", every gap -1000 - and this is that aligner's Smith-Waterman fill and path generator
+// (Bio/Align/_pairwisealigner.c SMITHWATERMAN_ALIGN, PathGenerator_next_smithwaterman, Biopython 1.84) step for step:
+// the same ties, end points and order. Every score is an integer, so its epsilon comparisons are exact ones here.
+// align.js boltzLocalStarts is the twin.
+inline std::vector<std::pair<int, int>> boltzLocalStarts(const std::string& query, const std::string& tmpl) {
+  static const int8_t M[27][27] = {
+    { 4,-2, 0,-2,-1,-2, 0,-2,-1,-1,-1,-1,-1,-2,-1,-1,-1,-1, 1, 0, 0, 0,-3,-1,-2,-1,-4},
+    {-2, 4,-3, 4, 1,-3,-1, 0,-3,-3, 0,-4,-3, 4,-1,-2, 0,-1, 0,-1,-3,-3,-4,-1,-3, 0,-4},
+    { 0,-3, 9,-3,-4,-2,-3,-3,-1,-1,-3,-1,-1,-3,-1,-3,-3,-3,-1,-1, 9,-1,-2,-1,-2,-3,-4},
+    {-2, 4,-3, 6, 2,-3,-1,-1,-3,-3,-1,-4,-3, 1,-1,-1, 0,-2, 0,-1,-3,-3,-4,-1,-3, 1,-4},
+    {-1, 1,-4, 2, 5,-3,-2, 0,-3,-3, 1,-3,-2, 0,-1,-1, 2, 0, 0,-1,-4,-2,-3,-1,-2, 4,-4},
+    {-2,-3,-2,-3,-3, 6,-3,-1, 0, 0,-3, 0, 0,-3,-1,-4,-3,-3,-2,-2,-2,-1, 1,-1, 3,-3,-4},
+    { 0,-1,-3,-1,-2,-3, 6,-2,-4,-4,-2,-4,-3, 0,-1,-2,-2,-2, 0,-2,-3,-3,-2,-1,-3,-2,-4},
+    {-2, 0,-3,-1, 0,-1,-2, 8,-3,-3,-1,-3,-2, 1,-1,-2, 0, 0,-1,-2,-3,-3,-2,-1, 2, 0,-4},
+    {-1,-3,-1,-3,-3, 0,-4,-3, 4, 3,-3, 2, 1,-3,-1,-3,-3,-3,-2,-1,-1, 3,-3,-1,-1,-3,-4},
+    {-1,-3,-1,-3,-3, 0,-4,-3, 3, 3,-3, 3, 2,-3,-1,-3,-2,-2,-2,-1,-1, 2,-2,-1,-1,-3,-4},
+    {-1, 0,-3,-1, 1,-3,-2,-1,-3,-3, 5,-2,-1, 0,-1,-1, 1, 2, 0,-1,-3,-2,-3,-1,-2, 1,-4},
+    {-1,-4,-1,-4,-3, 0,-4,-3, 2, 3,-2, 4, 2,-3,-1,-3,-2,-2,-2,-1,-1, 1,-2,-1,-1,-3,-4},
+    {-1,-3,-1,-3,-2, 0,-3,-2, 1, 2,-1, 2, 5,-2,-1,-2, 0,-1,-1,-1,-1, 1,-1,-1,-1,-1,-4},
+    {-2, 4,-3, 1, 0,-3, 0, 1,-3,-3, 0,-3,-2, 6,-1,-2, 0, 0, 1, 0,-3,-3,-4,-1,-2, 0,-4},
+    {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-4},
+    {-1,-2,-3,-1,-1,-4,-2,-2,-3,-3,-1,-3,-2,-2,-1, 7,-1,-2,-1,-1,-3,-2,-4,-1,-3,-1,-4},
+    {-1, 0,-3, 0, 2,-3,-2, 0,-3,-2, 1,-2, 0, 0,-1,-1, 5, 1, 0,-1,-3,-2,-2,-1,-1, 4,-4},
+    {-1,-1,-3,-2, 0,-3,-2, 0,-3,-2, 2,-2,-1, 0,-1,-2, 1, 5,-1,-1,-3,-3,-3,-1,-2, 0,-4},
+    { 1, 0,-1, 0, 0,-2, 0,-1,-2,-2, 0,-2,-1, 1,-1,-1, 0,-1, 4, 1,-1,-2,-3,-1,-2, 0,-4},
+    { 0,-1,-1,-1,-1,-2,-2,-2,-1,-1,-1,-1,-1, 0,-1,-1,-1,-1, 1, 5,-1, 0,-2,-1,-2,-1,-4},
+    { 0,-3, 9,-3,-4,-2,-3,-3,-1,-1,-3,-1,-1,-3,-1,-3,-3,-3,-1,-1, 9,-1,-2,-1,-2,-3,-4},
+    { 0,-3,-1,-3,-2,-1,-3,-3, 3, 2,-2, 1, 1,-3,-1,-2,-2,-3,-2, 0,-1, 4,-3,-1,-1,-2,-4},
+    {-3,-4,-2,-4,-3, 1,-2,-2,-3,-2,-3,-2,-1,-4,-1,-4,-2,-3,-3,-2,-2,-3,11,-1, 2,-2,-4},
+    {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-4},
+    {-2,-3,-2,-3,-2, 3,-3, 2,-1,-1,-2,-1,-1,-2,-1,-3,-1,-2,-2,-2,-2,-1, 2,-1, 7,-2,-4},
+    {-1, 0,-3, 1, 4,-3,-2, 0,-3,-3, 1,-3,-1, 0,-1,-1, 4, 0, 0,-1,-3,-2,-2,-1,-2, 4,-4},
+    {-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4, 1},
+  };
+  const int nA = (int)query.size(), nB = (int)tmpl.size();
+  if (nA == 0 || nB == 0) return {};
+  const std::vector<int> sA = blastpCodes(query, "the query"), sB = blastpCodes(tmpl, "the template");
+  const int GAP = -1000;
+  const uint8_t H = 0x1, V = 0x2, D = 0x4, START = 0x8, END = 0x10, DONE = 0x3, NONE = 0x7;
+  const size_t width = (size_t)nB + 1;
+  std::vector<uint8_t> trace((size_t)(nA + 1) * width, 0), path((size_t)(nA + 1) * width, 0);
+  for (int i = 0; i <= nA; ++i) trace[(size_t)i * width] = START;
+  for (int j = 1; j <= nB; ++j) trace[j] = START;
+  std::vector<int> row((size_t)nB + 1, 0);
+  int im = nA, jm = nB, maximum = 0;
+  // (SELECT_TRACE_SMITH_WATERMAN_HVD: the interior; _D: the last row and column, which take no gap)
+  auto cell = [&](int i, int j, int diagonal, bool gaps) {
+    int score = diagonal + M[sA[i - 1]][sB[j - 1]];
+    uint8_t t = D;
+    if (gaps) {
+      int temp = row[j - 1] + GAP;
+      if (temp > score) { score = temp; t = H; } else if (temp == score) t |= H;
+      temp = row[j] + GAP;
+      if (temp > score) { score = temp; t = V; } else if (temp == score) t |= V;
+    }
+    if (score <= 0) {
+      score = 0;
+      if (gaps) t = START;
+    } else if ((t & D) && score >= maximum) {
+      if (score > maximum) {
+        for (; im < i; ++im, jm = 0) for (; jm <= nB; ++jm) trace[(size_t)im * width + jm] &= (uint8_t)~END;
+        for (; jm < j; ++jm) trace[(size_t)im * width + jm] &= (uint8_t)~END;
+        im = i;
+        jm = j;
+      }
+      t |= END;
+    }
+    trace[(size_t)i * width + j] = t;
+    if (score > maximum) maximum = score;
+    int old = row[j];
+    row[j] = score;
+    return old;
+  };
+  int i = 1;
+  for (; i < nA; ++i) {
+    int diagonal = 0;
+    for (int j = 1; j < nB; ++j) diagonal = cell(i, j, diagonal, true);
+    cell(i, nB, diagonal, false);
+  }
+  {
+    int diagonal = 0;
+    for (int j = 1; j < nB; ++j) diagonal = cell(i, j, diagonal, false);
+    cell(i, nB, diagonal, false);
+  }
+  // no zero-score extension: a point no START reaches loses its traces and cannot end a path, and nothing extends past
+  // an end point
+  for (int j = 0; j <= nB; ++j) path[j] = 1;
+  for (int a = 1; a <= nA; ++a) {
+    path[(size_t)a * width] = 1;
+    for (int b = 1; b <= nB; ++b) {
+      uint8_t t = trace[(size_t)a * width + b];
+      if (!path[(size_t)(a - 1) * width + b - 1]) t &= (uint8_t)~D;
+      if (!path[(size_t)a * width + b - 1]) t &= (uint8_t)~H;
+      if (!path[(size_t)(a - 1) * width + b]) t &= (uint8_t)~V;
+      if (t & (START | H | V | D)) path[(size_t)a * width + b] = (t & END) ? 0 : 1;
+      else { path[(size_t)a * width + b] = 0; t = 0; }
+      trace[(size_t)a * width + b] = t;
+    }
+  }
+  path[0] = maximum == 0 ? NONE : 0;
+  // PathGenerator_next_smithwaterman, until it is done
+  std::vector<std::pair<int, int>> starts;
+  int iA = 0, iB = 0;
+  auto at = [&](int a, int b) { return (size_t)a * width + b; };
+  for (;;) {
+    if (path[0] == DONE || path[0] == NONE) break;
+    int a = iA, b = iB;
+    uint8_t t = 0;
+    uint8_t p = path[at(a, b)];
+    if (p) {
+      for (;;) {
+        if (p == H) {
+          t = trace[at(a, ++b)];
+          if (t & V) { path[at(--a, b)] = V; break; }
+          if (t & D) { --a; --b; path[at(a, b)] = D; break; }
+        } else if (p == V) {
+          t = trace[at(++a, b)];
+          if (t & D) { --a; --b; path[at(a, b)] = D; break; }
+        } else { ++a; ++b; }
+        p = path[at(a, b)];
+        if (!p) break;
+      }
+    }
+    if (p) t = trace[at(a, b)];
+    else {
+      bool found = false;
+      for (;;) {
+        if (b < nB) ++b;
+        else if (a < nA) { ++a; b = 0; }
+        else break;
+        t = trace[at(a, b)];
+        if (t & END) { t &= D; found = true; break; }
+      }
+      if (!found) { path[0] = DONE; break; }
+      path[at(a, b)] = 0;
+    }
+    for (;;) {
+      if (t & H) { --b; path[at(a, b)] = H; }
+      else if (t & V) { --a; path[at(a, b)] = V; }
+      else if (t & D) { --a; --b; path[at(a, b)] = D; }
+      else if (t & START) { iA = a; iB = b; starts.push_back({a, b}); break; }
+      else throw std::runtime_error("boltzLocalStarts: a path with no start");
+      t = trace[at(a, b)];
+    }
+  }
+  return starts;
+}
+// Boltz-2's query-to-template map for a template it aligns itself (colabfold-jax template_policy.boltz_offset_map):
+// each optimal local alignment's offset, template start less query start, applied by process_template_features
+// (boltz/data/feature/featurizerv2.py) to every query residue with a template residue at that offset - inside the
+// aligned block or not - a later alignment overwriting an earlier one. Empty when nothing aligns: Boltz-2 then has no
+// template there. In insertion order, as align.js boltzOffsetMap's Map.
+inline std::vector<std::pair<int, int>> boltzOffsetMap(const std::string& query, const std::string& tmpl) {
+  std::vector<std::pair<int, int>> map;
+  std::vector<int> slot(query.size(), -1);
+  for (const auto& s : boltzLocalStarts(query, tmpl)) {
+    int offset = s.second - s.first;
+    for (int q = std::max(0, -offset); q < std::min((int)query.size(), (int)tmpl.size() - offset); ++q) {
+      if (slot[q] < 0) { slot[q] = (int)map.size(); map.push_back({q, q + offset}); }
+      else map[slot[q]].second = q + offset;
+    }
+  }
+  return map;
+}
+
 // a JS Map<number, number>, in insertion order (a re-set key keeps its place)
 struct IndexMap {
   std::vector<std::pair<int, int>> e;
@@ -435,6 +850,154 @@ struct IndexMap {
     e.push_back({k, v});
   }
 };
+
+// gemmi.one_letter_code, as Boltz-2's parse_polymer spells a template chain's sequence (gemmi 0.6.5): the twenty, and
+// SEC U, PYL O, ASX B, GLX Z, TRY W; every other name X - MSE and a modified residue among them
+inline char gemmiOneLetter(const std::string& name) {
+  static const std::map<std::string, char> letters = {
+      {"ALA", 'A'}, {"ARG", 'R'}, {"ASN", 'N'}, {"ASP", 'D'}, {"CYS", 'C'}, {"GLN", 'Q'}, {"GLU", 'E'}, {"GLY", 'G'},
+      {"HIS", 'H'}, {"ILE", 'I'}, {"LEU", 'L'}, {"LYS", 'K'}, {"MET", 'M'}, {"PHE", 'F'}, {"PRO", 'P'}, {"SER", 'S'},
+      {"THR", 'T'}, {"TRP", 'W'}, {"TYR", 'Y'}, {"VAL", 'V'},
+      {"SEC", 'U'}, {"PYL", 'O'}, {"ASX", 'B'}, {"GLX", 'Z'}, {"TRY", 'W'}};
+  auto it = letters.find(name);
+  return it == letters.end() ? 'X' : it->second;
+}
+// gemmi's are_connected3 for a polypeptide (gemmi 0.6.5 polyheur.hpp): C to the next N within 1.5 peptide bonds, else
+// CA to CA within 5 A, else not connected
+inline bool gemmiConnected(const TemplateResidue& r1, const TemplateResidue& r2) {
+  auto near = [](const std::array<double, 3>& a, const std::array<double, 3>& b, double limit) {
+    const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz < limit * limit;
+  };
+  const auto* c = r1.atom("C");
+  const auto* n = r2.atom("N");
+  if (c && n) return near(*c, *n, 1.341 * 1.5);
+  const auto* a = r1.atom("CA");
+  const auto* b = r2.atom("CA");
+  if (a && b) return near(*a, *b, 5.0);
+  return false;
+}
+
+// gemmi.align_sequence_to_polymer with gemmi.AlignmentScoring() (match 1, mismatch -1, gap open -1, extend -1, a gap
+// between two connected residues -2 to open, between two that are not 0), as Boltz-2's parse_polymer calls it: the full
+// sequence (query) aligned globally to the structure's residues (target), and its match string - '|' a residue on its own
+// name, '.' on another, ' ' a gap. A literal port of gemmi 0.6.5 seqalign.hpp align_sequences and AlignmentResult's
+// backtrack, ties included. template-source.js gemmiMatchString is the twin.
+inline std::string gemmiMatchString(const std::vector<std::string>& full, const std::vector<TemplateResidue>& residues) {
+  std::map<std::string, int> encoding;
+  for (const auto& r : residues) encoding.emplace(r.resName, (int)encoding.size());
+  for (const auto& name : full) encoding.emplace(name, (int)encoding.size());
+  if (encoding.size() > 255) return "";
+  std::vector<int> query, target;
+  for (const auto& name : full) query.push_back(encoding.at(name));
+  for (const auto& r : residues) target.push_back(encoding.at(r.resName));
+  std::vector<int> gapo{0};
+  for (size_t k = 0; k + 1 < residues.size(); ++k) gapo.push_back(gemmiConnected(residues[k], residues[k + 1]) ? -2 : 0);
+  gapo.push_back(0);
+  const int Q = (int)query.size(), T = (int)target.size(), gape = -1, gapoe = -1 + gape;
+  std::vector<int32_t> H(Q + 1), E(Q + 1);
+  const int32_t gap0 = gapo[0] + gape;
+  H[0] = 0; E[0] = gap0 + gapoe;
+  for (int j = 1; j <= Q; ++j) { H[j] = gap0 + gape * (j - 1); E[j] = gap0 + gapoe + gape * j; }
+  std::vector<uint8_t> z((size_t)Q * T);
+  for (int i = 0; i < T; ++i) {
+    int32_t h1 = gapoe + gape * i, f = gapoe + gapoe + gape * i;
+    const int32_t gapx = i + 1 < (int)gapo.size() ? gapo[i + 1] + gape : gapoe;
+    for (int j = 0; j < Q; ++j) {
+      int32_t h = H[j], e = E[j];
+      H[j] = h1;
+      h += query[j] == target[i] ? 1 : -1;
+      uint8_t direction = 0;
+      if (h < e) { direction = 1; h = e; }
+      if (h <= f) { direction = 2; h = f; }
+      h1 = h;
+      h += gapoe;
+      e += gape;
+      if (e > h) direction |= 0x08; else e = h;
+      h = h1 + gapx;
+      E[j] = e;
+      f += gape;
+      if (f > h) direction |= 0x10; else f = h;
+      z[(size_t)i * Q + j] = direction;
+    }
+    H[Q] = h1;
+    E[Q] = -0x40000000;
+  }
+  // the backtrack, as (op, length): 0 match, 1 the full sequence alone, 2 the structure alone
+  std::vector<std::pair<int, int>> cigar;
+  auto push = [&](int op, int length) {
+    if (cigar.empty() || cigar.back().first != op) cigar.push_back({op, length});
+    else cigar.back().second += length;
+  };
+  int i = T - 1, j = Q - 1, state = 0;
+  while (i >= 0 && j >= 0) {
+    const uint32_t tmp = z[(size_t)i * Q + j];
+    if (state == 0 || (tmp & (1u << (state + 2))) == 0) state = (int)(tmp & 7);
+    if (state == 0) { push(0, 1); --i; --j; }
+    else if (state == 1) { push(2, 1); --i; }
+    else { push(1, 1); --j; }
+  }
+  if (i >= 0) push(2, i + 1);
+  else if (j >= 0) push(1, j + 1);
+  std::reverse(cigar.begin(), cigar.end());
+  std::string out;
+  int p1 = 0, p2 = 0;
+  for (const auto& item : cigar) {
+    if (item.first == 0) {
+      for (int k = 0; k < item.second; ++k, ++p1, ++p2) out += query[p1] == target[p2] ? '|' : '.';
+    } else {
+      (item.first == 1 ? p1 : p2) += item.second;
+      out.append(item.second, ' ');
+    }
+  }
+  return out;
+}
+
+// Boltz-2's map of a template onto its query chain. Its parse_polymer aligns the chain's full sequence (SEQRES in a PDB,
+// _entity_poly_seq in an mmCIF) to the residues (gemmiMatchString) and walks the match string: position j of the
+// sequence takes the next unread residue at a '|' and is unresolved otherwise, and it fails - its IndexError and
+// "Alignment mismatch!" - where the walk runs past the sequence or reaches a residue of another name, which this refuses
+// in its place. The template's sequence, in gemmi's one-letter codes, is then aligned to the query (boltzOffsetMap); a
+// position the walk left unresolved maps to nothing. Empty (nullopt) when no local alignment scores above zero: Boltz-2
+// has no template there (the hit is dropped). template-source.js boltzTemplateMap is the twin.
+inline std::optional<IndexMap> boltzTemplateMap(const TemplateStructure& s, const std::string& query) {
+  if (!s.hasFullSequence || s.fullSequence.empty())
+    throw std::runtime_error("template chain " + s.chain + " lists no sequence (SEQRES, or _entity_poly_seq in an mmCIF), "
+                             "and Boltz-2 aligns a template through it");
+  const auto& full = s.fullSequence;
+  const std::string match = gemmiMatchString(full, s.residues);
+  std::vector<int> residueAt(full.size(), -1);
+  size_t next = 0;
+  for (size_t j = 0; j < match.size(); ++j) {
+    if (j >= full.size() || (match[j] == '|' && s.residues[next].resName != full[j]))
+      throw std::runtime_error("template chain " + s.chain + "'s residues do not align to its sequence as Boltz-2 reads "
+                               "them (its parse_polymer fails on this file)");
+    if (match[j] == '|') residueAt[j] = (int)next++;
+  }
+  std::string letters;
+  for (const auto& name : full) letters += gemmiOneLetter(name);
+  auto offsets = boltzOffsetMap(query, letters);
+  if (offsets.empty()) return std::nullopt;
+  IndexMap map;
+  for (const auto& qa : offsets) if (residueAt[qa.second] >= 0) map.set(qa.first, residueAt[qa.second]);
+  return map;
+}
+
+// a PDB's SEQRES records for one chain, as residue names (empty when it has none) - template-source.js pdbSeqres
+inline std::vector<std::string> pdbSeqres(const std::string& text, const std::string& chain) {
+  std::vector<std::string> out;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t nl = text.find('\n', at);
+    if (nl == std::string::npos) nl = text.size();
+    const std::string line = text.substr(at, nl - at);
+    at = nl + 1;
+    if (line.compare(0, 6, "SEQRES") != 0 || line.size() < 12 || std::string(1, line[11]) != chain) continue;
+    std::istringstream fields(line.size() > 19 ? line.substr(19, 61) : std::string());
+    for (std::string name; fields >> name;) out.push_back(name);
+  }
+  return out;
+}
 
 struct TemplateSlot {
   int slots = NUM_DENSE;
@@ -517,7 +1080,7 @@ struct BuildOptions {
   bool atom37 = false;
   TemplatePolicy policy;
 };
-struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; bool dropped = false; };
+struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; bool dropped = false; std::string dropReason; };
 
 // /^\s*(data_|#|loop_|_)/m over the first 4096 characters, and an _atom_site. anywhere: an mmCIF, not a PDB
 // (a line scan rather than std::regex's multiline, which older libstdc++ lacks)
@@ -540,14 +1103,23 @@ inline std::array<int, 3> backboneSlots(int code);
 inline Built buildTemplate(const BuildOptions& o) {
   TemplatePolicy read = o.policy;
   if (o.atom37) read.arginines = false;
-  TemplateStructure s = looksLikeCif(o.text) ? residuesFromCif(o.text, o.chain, read) : chainResidues(o.text, o.chain, read);
+  const bool cif = looksLikeCif(o.text);
+  TemplateStructure s = cif ? residuesFromCif(o.text, o.chain, read) : chainResidues(o.text, o.chain, read);
+  if (!cif && read.boltzOffsets) { s.fullSequence = pdbSeqres(o.text, s.chain); s.hasFullSequence = true; }
   if (s.residues.empty())
     throw std::runtime_error(o.chain == nullptr ? "that structure has no protein chain this can read" : "that structure has no chain " + *o.chain);
   if (o.policy.modified == 2)   // (chai1: a hit holding a residue outside its standard codes is dropped - buildTemplate)
     for (auto& r : s.residues)
-      if (!r.resName.empty() && r.resName != "UNK" && !isStandardAmino(r.resName)) { Built b; b.dropped = true; return b; }
+      if (!r.resName.empty() && r.resName != "UNK" && !isStandardAmino(r.resName)) {
+        Built b; b.dropped = true; b.dropReason = "this model reads no hit with a modified residue"; return b;
+      }
   IndexMap map;
-  if (o.mapping) {
+  if (o.policy.boltzOffsets && !o.query.empty()) {
+    // (Boltz-2 aligns every template itself, a job's mapping or not - colabfold-jax template_policy "boltz_offset")
+    auto aligned = boltzTemplateMap(s, o.query);
+    if (!aligned) { Built b; b.dropped = true; b.dropReason = "no local alignment to its query chain"; return b; }
+    map = *aligned;
+  } else if (o.mapping) {
     std::map<int, int> byLabel;
     // (a JS Map: a later residue of the same label overwrites)
     for (size_t at = 0; at < s.residues.size(); ++at) if (s.residues[at].hasLabel) byLabel[s.residues[at].labelSeq - 1] = (int)at;
@@ -602,8 +1174,8 @@ inline Built buildTemplate(const BuildOptions& o) {
   return b;
 }
 
-// mergeTemplateSlots: several chains' dense slots as one, each token from the one part that covers it
-inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots) {
+// Merge dense slots. Only resolved atoms claim a token: fragments of one chain can cover complementary residues.
+inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots, bool keepSequence = false) {
   if (slots.empty()) throw std::runtime_error("no template slots to merge");
   if (slots.size() == 1) return slots[0];
   int tokens = (int)slots[0].aatype.size();
@@ -631,10 +1203,17 @@ inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots) {
       ++m.covered;
     }
   }
+  // AF3 keeps mapped, unresolved residues. Without geometry, use the first non-gap restype in input order.
+  if (keepSequence) {
+    for (const auto& s : slots)
+      for (int t = 0; t < tokens; ++t)
+        if (!taken[t] && m.aatype[t] == GAP_AATYPE && s.aatype[t] != GAP_AATYPE)
+          m.aatype[t] = s.aatype[t];
+  }
   return m;
 }
 
-// mergeAtom37Templates: AF2's one slot over a complex
+// mergeAtom37Templates: the chain parts of one AF2 template slot
 inline TemplateSlot mergeAtom37Templates(const std::vector<Built>& built, int tokens) {
   TemplateSlot m;
   m.slots = 37;
@@ -698,7 +1277,8 @@ inline void pseudoBeta(const std::vector<int>& aatype, const std::vector<float>&
 struct Geometry { std::vector<int> bin; int bins = 39; std::vector<float> pseudoBetaMask2d, unitVector, backboneMask2d; };
 
 // templateGeometry (dense): each pair's distogram bin (-1 for none), masks and unit vector; chai's own distogram
-inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai) {
+inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
+                                 bool addFrameEpsilon = false) {
   const int DGRAM_BINS = 39;
   const double DGRAM_MIN = 3.25, DGRAM_MAX = 50.75;
   std::vector<float> positions((size_t)tokens * NUM_DENSE * 3);
@@ -709,6 +1289,10 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
   std::vector<float> beta, betaMask;
   pseudoBeta(t.aatype, positions, t.atomMask, tokens, beta, betaMask);
   // backboneFrames
+  // IntelliFold 2.0.4, Protenix, Mol-1, and OpenDDE
+  // TemplateFeatures.compute_template_unit_vector add epsilon=1e-6 after each
+  // norm, including the two frame axes.
+  const double frameEpsilon = addFrameEpsilon ? 1e-6 : 0.;
   std::vector<float> rot((size_t)tokens * 9), trans((size_t)tokens * 3), frameMask(tokens);
   for (int token = 0; token < tokens; ++token) {
     auto bb = backboneSlots(t.aatype[token]);
@@ -719,12 +1303,12 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
     for (int x = 0; x < 3; ++x) trans[token * 3 + x] = (float)at(b, x);
     double e1[3] = {at(c, 0) - at(b, 0), at(c, 1) - at(b, 1), at(c, 2) - at(b, 2)};
     double v2[3] = {at(a, 0) - at(b, 0), at(a, 1) - at(b, 1), at(a, 2) - at(b, 2)};
-    double n1 = jsmath::hypot(e1[0], e1[1], e1[2]);
+    double n1 = jsmath::hypot(e1[0], e1[1], e1[2]) + frameEpsilon;
     if (n1 == 0 || std::isnan(n1)) n1 = 1;
     for (double& v : e1) v /= n1;
     double dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
     double e2[3] = {v2[0] - dot * e1[0], v2[1] - dot * e1[1], v2[2] - dot * e1[2]};
-    double n2 = jsmath::hypot(e2[0], e2[1], e2[2]);
+    double n2 = jsmath::hypot(e2[0], e2[1], e2[2]) + frameEpsilon;
     if (n2 == 0 || std::isnan(n2)) n2 = 1;
     for (double& v : e2) v /= n2;
     double e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
@@ -747,16 +1331,32 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
       double x = (double)rot[row] * dx + (double)rot[row + 3] * dy + (double)rot[row + 6] * dz;
       double y = (double)rot[row + 1] * dx + (double)rot[row + 4] * dy + (double)rot[row + 7] * dz;
       double z = (double)rot[row + 2] * dx + (double)rot[row + 5] * dy + (double)rot[row + 8] * dz;
-      double norm = std::max(std::sqrt(x * x + y * y + z * z), 1e-6);
+      double length = std::sqrt(x * x + y * y + z * z);
+      double norm = addFrameEpsilon ? length + frameEpsilon : std::max(length, 1e-6);
       g.unitVector[pair * 3] = (float)((x / norm) * backbone);
       g.unitVector[pair * 3 + 1] = (float)((y / norm) * backbone);
       g.unitVector[pair * 3 + 2] = (float)((z / norm) * backbone);
     }
   if (chai) {
+    // chai-lab 0.6.1 TemplateHit.indices_query includes internal gaps and
+    // trims the ends. LoadedTemplate gives a missing beta within that span
+    // distance 100 (class 37). align_2d leaves each flank at zero.
+    const auto covered = coverageOf(t, tokens);
+    std::vector<bool> aligned(tokens);
+    for (int i = 0; i < tokens; ++i) {
+      bool left = false, right = false;
+      for (int j = 0; j < tokens; ++j) {
+        if (!covered[j] || !multichain[(size_t)i * tokens + j]) continue;
+        left |= j <= i;
+        right |= j >= i;
+      }
+      aligned[i] = left && right;
+    }
     for (int i = 0; i < tokens; ++i)
       for (int j = 0; j < tokens; ++j) {
         size_t pair = (size_t)i * tokens + j;
-        int cls = 38;
+        // TemplateDistogramGenerator reserves 38 for different chains.
+        int cls = !multichain[pair] ? 38 : (aligned[i] && aligned[j] ? 37 : 0);
         if (g.pseudoBetaMask2d[pair] > 0) {
           double sq = 1e-10;
           for (int k = 0; k < 3; ++k) { double d = (double)beta[i * 3 + k] - beta[j * 3 + k]; sq += d * d; }
@@ -816,8 +1416,7 @@ inline FusedRows rosettafold3Rows(const TemplateSlot& t, const std::vector<float
     double squared = 1e-10;
     for (int x = 0; x < 3; ++x) { double d = (double)(*ca)[i * 3 + x] - (*ca)[j * 3 + x]; squared += d * d; }
     double distance = std::isfinite(squared) ? std::sqrt(squared) : 1e9;
-    int bin = 0;
-    for (double b : bounds) if (distance > b) ++bin;
+    int bin = std::isnan(distance) ? 0 : (int)(std::lower_bound(bounds.begin(), bounds.end(), distance) - bounds.begin());
     row[bin] = (float)has;
     row[64] = (float)has;
     row[65] = (float)(noiseLevel * has);
@@ -867,8 +1466,7 @@ inline FusedRows boltz2Rows(const TemplateSlot& t, const std::vector<float>& asy
     double squared = 1e-10;
     for (int x = 0; x < 3; ++x) { double d = (double)(*cb)[i * 3 + x] - (*cb)[j * 3 + x]; squared += d * d; }
     double distance = std::sqrt(squared);
-    int bin = 0;
-    for (double e : edges) if (distance > e) ++bin;
+    int bin = std::isnan(distance) ? 0 : (int)(std::lower_bound(edges.begin(), edges.end(), distance) - edges.begin());
     row[bin] = (float)asym;
     row[BINS] = (float)((double)(*cbMask)[i] * (*cbMask)[j] * asym);
     for (int k = 0; k < 3; ++k) {
@@ -888,7 +1486,8 @@ inline FusedRows boltz2Rows(const TemplateSlot& t, const std::vector<float>& asy
 // protenix's 108: the nine-projection embedder's own features, concatenated
 inline FusedRows protenixRows(const TemplateSlot& t, const std::vector<float>& mask, int tokens, int distogramBins, int restypes, int width) {
   if (distogramBins != 39) throw std::runtime_error("this dialect wants " + std::to_string(distogramBins) + " distogram bins and templateGeometry computes 39");
-  auto g = std::make_shared<Geometry>(templateGeometry(t, mask, tokens, false));
+  // Protenix and Mol-1 TemplateFeatures.compute_template_unit_vector add epsilon=1e-6 after each norm, matching OpenDDE.
+  auto g = std::make_shared<Geometry>(templateGeometry(t, mask, tokens, false, true));
   auto aatype = std::make_shared<std::vector<int>>(t.aatype);
   FusedRows r;
   r.width = width; r.tokens = tokens;
@@ -914,26 +1513,283 @@ inline FusedRows protenixRows(const TemplateSlot& t, const std::vector<float>& m
   return r;
 }
 
+// HelixFold3's 108 (colabfold-jax template_modules.py HelixFold3TemplateEmbedding._features; PaddleHelix
+// modules_all_atom.py TemplateEmbedder): [distogram 39, frame mask 1, unit vector 3, pseudo-beta mask 1] times the
+// same-chain mask, then the restype one-hot varying along j (44..75) and along i (76..107). The distogram is NOT masked
+// by the pseudo-beta mask - an absent residue bins its distance to the origin - the unit vector is AF2's (residue i's
+// frame, C on x and N in the xy plane, divided by sqrt(1e-6 + |v|^2), times both frame masks), and an UNK template
+// residue reads its geometry through ALA's slots. Float32 throughout, as the reference computes it. `t` null: an empty
+// slot (no atoms), whose rows are the restype columns of `aatype` alone.
+inline FusedRows hf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask, int tokens) {
+  auto cb = std::make_shared<std::vector<float>>((size_t)tokens * 3, 0.f), cbMask = std::make_shared<std::vector<float>>(tokens, 0.f);
+  auto ca = std::make_shared<std::vector<float>>((size_t)tokens * 3, 0.f), rot = std::make_shared<std::vector<float>>((size_t)tokens * 9, 0.f);
+  auto frameMask = std::make_shared<std::vector<float>>(tokens, 0.f);
+  if (t) {
+    for (int token = 0; token < tokens; ++token) {
+      int geo = aatype[token] == 20 ? 0 : aatype[token];
+      auto pos = [&](int slot, int axis) { return t->atomPositions[((size_t)token * NUM_DENSE + slot) * 3 + axis]; };
+      auto msk = [&](int slot) { return t->atomMask[(size_t)token * NUM_DENSE + slot]; };
+      int pb = pseudoBetaSlot(geo);
+      for (int x = 0; x < 3; ++x) (*cb)[token * 3 + x] = pos(pb, x);
+      (*cbMask)[token] = msk(pb) > 0 ? 1.f : 0.f;
+      auto bb = backboneSlots(geo);                       // [C, CA, N]
+      (*frameMask)[token] = msk(bb[0]) * msk(bb[1]) * msk(bb[2]);
+      float v1[3], v2[3];
+      for (int x = 0; x < 3; ++x) { v1[x] = pos(bb[0], x) - pos(bb[1], x); v2[x] = pos(bb[2], x) - pos(bb[1], x); (*ca)[token * 3 + x] = pos(bb[1], x); }
+      float n1 = std::sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2] + 1e-20f);
+      float e1[3] = {v1[0] / n1, v1[1] / n1, v1[2] / n1};
+      float dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
+      float u2[3] = {v2[0] - e1[0] * dot, v2[1] - e1[1] * dot, v2[2] - e1[2] * dot};
+      float n2 = std::sqrt(u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2] + 1e-20f);
+      float e2[3] = {u2[0] / n2, u2[1] / n2, u2[2] / n2};
+      float e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+      for (int d = 0; d < 3; ++d) { (*rot)[token * 9 + d * 3] = e1[d]; (*rot)[token * 9 + d * 3 + 1] = e2[d]; (*rot)[token * 9 + d * 3 + 2] = e3[d]; }
+    }
+  }
+  auto lower = std::make_shared<std::vector<float>>(39);
+  for (int k = 0; k < 39; ++k) { float e = (float)(3.25 + (50.75 - 3.25) * k / 38.0); (*lower)[k] = e * e; }
+  auto types = std::make_shared<std::vector<int>>(aatype);
+  const bool real = t != nullptr;
+  FusedRows r;
+  r.width = 108; r.tokens = tokens;
+  r.fill = [=, &asymMask](int i, int j, std::vector<float>& row) {
+    size_t pair = (size_t)i * tokens + j;
+    float asym = asymMask[pair];
+    if (real) {
+      float d2 = 0;
+      for (int x = 0; x < 3; ++x) { float d = (*cb)[i * 3 + x] - (*cb)[j * 3 + x]; d2 += d * d; }
+      for (int k = 0; k < 39; ++k) {
+        float hi = k + 1 < 39 ? (*lower)[k + 1] : 1e8f;
+        if (d2 > (*lower)[k] && d2 < hi) row[k] = asym;
+      }
+      float fr = (*frameMask)[i] * (*frameMask)[j];
+      float diff[3], v[3];
+      for (int x = 0; x < 3; ++x) diff[x] = (*ca)[j * 3 + x] - (*ca)[i * 3 + x];
+      for (int k = 0; k < 3; ++k) {
+        v[k] = 0;
+        for (int d = 0; d < 3; ++d) v[k] += (*rot)[i * 9 + d * 3 + k] * diff[d];
+      }
+      float norm = std::sqrt(1e-6f + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      row[39] = fr * asym;
+      for (int k = 0; k < 3; ++k) row[40 + k] = v[k] / norm * fr * asym;
+      row[43] = (*cbMask)[i] * (*cbMask)[j] * asym;
+    }
+    int ti = (*types)[i], tj = (*types)[j];
+    if (tj >= 0 && tj < 32) row[44 + tj] = 1;
+    if (ti >= 0 && ti < 32) row[76 + ti] = 1;
+  };
+  return r;
+}
+
+inline void compactSparseRows(std::vector<int>& idx, std::vector<float>& val, size_t rows, int maxNz, int K) {
+  if (K < maxNz) {
+    for (size_t r = 1; r < rows; ++r) {
+      std::memmove(&idx[r * K], &idx[r * maxNz], (size_t)K * sizeof(int));
+      std::memmove(&val[r * K], &val[r * maxNz], (size_t)K * sizeof(float));
+    }
+    idx.resize(rows * (size_t)K);
+    val.resize(rows * (size_t)K);
+  }
+}
+
+// Single-pass direct sparse emitters (bit-exact with rosettafold3Rows / boltz2Rows / protenixRows + sparseRows).
+inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
+                                   std::vector<int>& idx, std::vector<float>& val, int& K) {
+  double bounds[63];
+  for (int at = 0; at < 30; ++at) bounds[at] = 1.0 + at * 0.1;
+  for (int at = 0; at < 33; ++at) bounds[30 + at] = 4.0 + at * 0.5;
+  std::vector<float> ca((size_t)tokens * 3), caMask(tokens);
+  for (int token = 0; token < tokens; ++token) {
+    int slot = backboneSlots(t.aatype[token])[1];
+    caMask[token] = t.atomMask[(size_t)token * NUM_DENSE + slot];
+    for (int x = 0; x < 3; ++x) ca[token * 3 + x] = t.atomPositions[((size_t)token * NUM_DENSE + slot) * 3 + x];
+  }
+  const double noiseLevel = (std::log(std::sqrt(2.0) * 1e-5 / 16.0) + 1.2) / 1.5;
+  const size_t pairs = (size_t)tokens * tokens;
+  constexpr int MAX_NZ = 3;
+  idx.assign(pairs * MAX_NZ, -1);
+  val.assign(pairs * MAX_NZ, 0.0f);
+  K = 1;
+  for (int i = 0; i < tokens; ++i) {
+    const double ci = caMask[i];
+    const double xi = ca[i * 3], yi = ca[i * 3 + 1], zi = ca[i * 3 + 2];
+    const size_t rowOff = (size_t)i * tokens;
+    for (int j = 0; j < tokens; ++j) {
+      const size_t pair = rowOff + j;
+      double has = ci * (double)caMask[j] * asymMask[pair];
+      if (!(has > 0)) continue;
+      double dx = xi - (double)ca[j * 3], dy = yi - (double)ca[j * 3 + 1], dz = zi - (double)ca[j * 3 + 2];
+      double squared = 1e-10 + dx * dx + dy * dy + dz * dz;
+      double distance = std::isfinite(squared) ? std::sqrt(squared) : 1e9;
+      int bin = (int)(std::lower_bound(bounds, bounds + 63, distance) - bounds);
+      const size_t dst = pair * MAX_NZ;
+      const float hf = (float)has, nf = (float)(noiseLevel * has);
+      int m = 0;
+      if (hf != 0.0f) { idx[dst + m] = bin; val[dst + m] = hf; ++m; idx[dst + m] = 64; val[dst + m] = hf; ++m; }
+      if (nf != 0.0f) { idx[dst + m] = 65; val[dst + m] = nf; ++m; }
+      if (m > K) K = m;
+    }
+  }
+  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+}
+
+inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
+                             std::vector<int>& idx, std::vector<float>& val, int& K) {
+  const int BINS = 38, RESTYPES = 33, restypeAt = BINS + 1 + 3 + 1;
+  std::vector<float> cb, cbMask;
+  pseudoBeta(t.aatype, t.atomPositions, t.atomMask, tokens, cb, cbMask);
+  std::vector<float> rotation((size_t)tokens * 9), translation((size_t)tokens * 3), frameMask(tokens), covered(tokens), ca((size_t)tokens * 3);
+  for (int token = 0; token < tokens; ++token) {
+    double any = 0;
+    for (int k = 0; k < NUM_DENSE; ++k) any += t.atomMask[(size_t)token * NUM_DENSE + k];
+    covered[token] = any > 0 ? 1 : 0;
+    auto bb = backboneSlots(t.aatype[token]);
+    auto at = [&](int slot, int axis) { return (double)t.atomPositions[((size_t)token * NUM_DENSE + slot) * 3 + axis]; };
+    frameMask[token] = (float)((double)t.atomMask[(size_t)token * NUM_DENSE + bb[0]] * t.atomMask[(size_t)token * NUM_DENSE + bb[1]]
+                               * t.atomMask[(size_t)token * NUM_DENSE + bb[2]]);
+    double v1[3], v2[3];
+    for (int x = 0; x < 3; ++x) { v1[x] = at(bb[0], x) - at(bb[1], x); v2[x] = at(bb[2], x) - at(bb[1], x); }
+    auto norm = [](const double* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) + 1e-10; };
+    double e1[3];
+    for (int x = 0; x < 3; ++x) e1[x] = v1[x] / norm(v1);
+    double dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
+    double u2[3];
+    for (int x = 0; x < 3; ++x) u2[x] = v2[x] - e1[x] * dot;
+    double e2[3];
+    for (int x = 0; x < 3; ++x) e2[x] = u2[x] / norm(u2);
+    double e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    for (int d = 0; d < 3; ++d) {
+      rotation[token * 9 + d * 3] = (float)e1[d]; rotation[token * 9 + d * 3 + 1] = (float)e2[d]; rotation[token * 9 + d * 3 + 2] = (float)e3[d];
+    }
+    for (int x = 0; x < 3; ++x) { translation[token * 3 + x] = (float)at(bb[1], x); ca[token * 3 + x] = (float)at(bb[1], x); }
+  }
+  double edges[37];
+  for (int i = 0; i < 37; ++i) edges[i] = 3.25 + (50.75 - 3.25) * i / 36;
+  const size_t pairs = (size_t)tokens * tokens;
+  constexpr int MAX_NZ = 8;
+  idx.assign(pairs * MAX_NZ, -1);
+  val.assign(pairs * MAX_NZ, 0.0f);
+  K = 1;
+  for (int i = 0; i < tokens; ++i) {
+    const double cbi0 = cb[i * 3], cbi1 = cb[i * 3 + 1], cbi2 = cb[i * 3 + 2];
+    const double cbmi = cbMask[i], fmi = frameMask[i];
+    const double cai0 = ca[i * 3], cai1 = ca[i * 3 + 1], cai2 = ca[i * 3 + 2];
+    const int ti = covered[i] != 0 ? t.aatype[i] + 2 : 0;
+    const bool hasTi = ti >= 0 && ti < RESTYPES;
+    const size_t rowOff = (size_t)i * tokens;
+    for (int j = 0; j < tokens; ++j) {
+      const size_t pair = rowOff + j;
+      const double asym = asymMask[pair];
+      const double d0 = cbi0 - (double)cb[j * 3], d1 = cbi1 - (double)cb[j * 3 + 1], d2 = cbi2 - (double)cb[j * 3 + 2];
+      const double distance = std::sqrt(1e-10 + d0 * d0 + d1 * d1 + d2 * d2);
+      const int bin = std::isnan(distance) ? 0 : (int)(std::lower_bound(edges, edges + 37, distance) - edges);
+      const size_t dst = pair * MAX_NZ;
+      int m = 0;
+      const float af = (float)asym;
+      if (af != 0.0f) { idx[dst + m] = bin; val[dst + m] = af; ++m; }
+      const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
+      if (cbm != 0.0f) { idx[dst + m] = BINS; val[dst + m] = cbm; ++m; }
+      const double r0 = cai0 - (double)translation[j * 3], r1 = cai1 - (double)translation[j * 3 + 1], r2 = cai2 - (double)translation[j * 3 + 2];
+      const float* rot = &rotation[(size_t)j * 9];
+      for (int k = 0; k < 3; ++k) {
+        double value = (double)rot[k] * r0 + (double)rot[3 + k] * r1 + (double)rot[6 + k] * r2;
+        double sign = value > 0 ? 1 : value < 0 ? -1 : value;
+        const float sf = (float)(sign * asym);
+        if (sf != 0.0f) { idx[dst + m] = BINS + 1 + k; val[dst + m] = sf; ++m; }
+      }
+      const float fm = (float)(fmi * (double)frameMask[j] * asym);
+      if (fm != 0.0f) { idx[dst + m] = BINS + 4; val[dst + m] = fm; ++m; }
+      if (hasTi) { idx[dst + m] = restypeAt + ti; val[dst + m] = 1.0f; ++m; }
+      const int tj = covered[j] != 0 ? t.aatype[j] + 2 : 0;
+      if (tj >= 0 && tj < RESTYPES) { idx[dst + m] = restypeAt + RESTYPES + tj; val[dst + m] = 1.0f; ++m; }
+      if (m > K) K = m;
+    }
+  }
+  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+}
+
+inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& mask, int tokens,
+                               int distogramBins, int restypes,
+                               std::vector<int>& idx, std::vector<float>& val, int& K) {
+  if (distogramBins != 39) throw std::runtime_error("this dialect wants " + std::to_string(distogramBins) + " distogram bins and templateGeometry computes 39");
+  auto g = templateGeometry(t, mask, tokens, false, true);
+  static constexpr int vendorRestype[] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    31, 21, 22, 23, 24, 26, 27, 28, 29, 25
+  };
+  const int restypeI = distogramBins + 1, restypeJ = restypeI + restypes, vectorAt = restypeJ + restypes;
+  const size_t pairs = (size_t)tokens * tokens;
+  constexpr int MAX_NZ = 8;
+  idx.assign(pairs * MAX_NZ, -1);
+  val.assign(pairs * MAX_NZ, 0.0f);
+  std::vector<int> mapped(tokens);
+  for (int i = 0; i < tokens; ++i) {
+    int c = t.aatype[i];
+    mapped[i] = (c >= 0 && c < 31) ? vendorRestype[c] : -1;
+  }
+  K = 1;
+  for (int i = 0; i < tokens; ++i) {
+    const int cj = mapped[i];
+    const bool hasCj = cj >= 0 && cj < restypes;
+    const size_t rowOff = (size_t)i * tokens;
+    for (int j = 0; j < tokens; ++j) {
+      const size_t pair = rowOff + j;
+      const size_t dst = pair * MAX_NZ;
+      int m = 0;
+      const int b = g.bin[pair];
+      if (b >= 0) { idx[dst + m] = b; val[dst + m] = 1.0f; ++m; }
+      const float pbm = g.pseudoBetaMask2d[pair];
+      if (pbm != 0.0f) { idx[dst + m] = distogramBins; val[dst + m] = pbm; ++m; }
+      const int ci = mapped[j];
+      if (ci >= 0 && ci < restypes) { idx[dst + m] = restypeI + ci; val[dst + m] = 1.0f; ++m; }
+      if (hasCj) { idx[dst + m] = restypeJ + cj; val[dst + m] = 1.0f; ++m; }
+      const float* uv = &g.unitVector[pair * 3];
+      if (uv[0] != 0.0f) { idx[dst + m] = vectorAt + 0; val[dst + m] = uv[0]; ++m; }
+      if (uv[1] != 0.0f) { idx[dst + m] = vectorAt + 1; val[dst + m] = uv[1]; ++m; }
+      if (uv[2] != 0.0f) { idx[dst + m] = vectorAt + 2; val[dst + m] = uv[2]; ++m; }
+      const float bbm = g.backboneMask2d[pair];
+      if (bbm != 0.0f) { idx[dst + m] = vectorAt + 3; val[dst + m] = bbm; ++m; }
+      if (m > K) K = m;
+    }
+  }
+  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+}
+
 // sparseTemplateFeatures over rows: K the most nonzeros any row has (at least 1), each row's (column, value) in column
 // order, padding -1 / 0
 inline void sparseRows(const std::function<void(size_t row, std::vector<float>& dense)>& rowAt, size_t rows, int width,
                        std::vector<int>& idx, std::vector<float>& val, int& K) {
   std::vector<float> dense(width);
+  std::vector<int> nzCounts(rows);
+  std::vector<int> allIdx;
+  std::vector<float> allVal;
+  allIdx.reserve(rows * 8);
+  allVal.reserve(rows * 8);
   K = 1;
   for (size_t r = 0; r < rows; ++r) {
     std::fill(dense.begin(), dense.end(), 0.0f);
     rowAt(r, dense);
     int nz = 0;
-    for (float v : dense) if (v != 0) ++nz;
-    K = std::max(K, nz);
+    for (int c = 0; c < width; ++c) {
+      if (dense[c] != 0.0f) {
+        allIdx.push_back(c);
+        allVal.push_back(dense[c]);
+        ++nz;
+      }
+    }
+    nzCounts[r] = nz;
+    if (nz > K) K = nz;
   }
-  idx.assign(rows * K, -1);
-  val.assign(rows * K, 0.0f);
+  idx.assign(rows * (size_t)K, -1);
+  val.assign(rows * (size_t)K, 0.0f);
+  size_t off = 0;
   for (size_t r = 0; r < rows; ++r) {
-    std::fill(dense.begin(), dense.end(), 0.0f);
-    rowAt(r, dense);
-    int k = 0;
-    for (int c = 0; c < width; ++c) if (dense[c] != 0) { idx[r * K + k] = c; val[r * K + k] = dense[c]; ++k; }
+    int nz = nzCounts[r];
+    if (nz) {
+      std::memcpy(&idx[r * (size_t)K], &allIdx[off], (size_t)nz * sizeof(int));
+      std::memcpy(&val[r * (size_t)K], &allVal[off], (size_t)nz * sizeof(float));
+      off += (size_t)nz;
+    }
   }
 }
 

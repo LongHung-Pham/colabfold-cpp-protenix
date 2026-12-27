@@ -2,7 +2,9 @@
 // its own words), web/entities.js entitiesProblem / expandEntities / parseBond, web/sequence.js cleanSequence.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <optional>
@@ -132,11 +134,17 @@ struct BondRowEnd { std::string chain; int residue; bool hasAtom; std::string at
 inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::string& value) {
   std::string text = trimWs(value);
   if (text.empty()) return std::nullopt;
-  std::vector<std::string> sides;
-  size_t s = 0, d;
-  while ((d = text.find('-', s)) != std::string::npos) { sides.push_back(text.substr(s, d - s)); s = d + 1; }
-  sides.push_back(text.substr(s));
-  if (sides.size() != 2) return std::nullopt;
+  // (a coordination bond keeps its order too, written straight after the `>` - `>=`, `>~`; `>` alone single - which
+  // only the job JSON carries, as web/entities.js parseBond)
+  if (const size_t arrow = text.find('>'); arrow != std::string::npos && arrow + 1 < text.size() &&
+      std::strchr("-=#$~*", text[arrow + 1]) != nullptr)
+    text.erase(arrow + 1, 1);
+  // (`-` single, `=` double, `#` triple, `$` quadruple, `~` inferred, `*` aromatic, `>` coordination: exactly one -
+  // bondRowOrder; web/entities.js parseBond)
+  if (std::count_if(text.begin(), text.end(), [](char c) { return c != 0 && std::strchr("-=#$~*>", c) != nullptr; }) != 1)
+    return std::nullopt;
+  const size_t d = text.find_first_of("-=#$~*>");
+  std::vector<std::string> sides{text.substr(0, d), text.substr(d + 1)};
   static const std::regex end(R"(^\s*([A-Za-z]+)\s*(\d+)\s*(?::\s*([A-Za-z0-9']+)\s*)?$)");
   auto one = [&](const std::string& side) -> std::optional<BondRowEnd> {
     std::smatch m;
@@ -147,6 +155,21 @@ inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::str
   auto from = one(sides[0]), to = one(sides[1]);
   if (!from || !to) return std::nullopt;
   return std::make_pair(*from, *to);
+}
+// a bond row's order: `=` a double, `#` a triple, `$` a quadruple, `~` 0 (the job's "?", inferred), `*` -1 (its "arom"),
+// `>` -2 (a coordination bond, its bondedAtomTypes metalc), else single (the job's bondedAtomOrders; only RoseTTAFold3's
+// link chemistry reads it)
+inline int bondRowOrder(const std::string& value) {
+  if (value.find('>') != std::string::npos) return -2;   // (first: `>=` is a coordination bond whose order is double)
+  return value.find('=') != std::string::npos ? 2 : value.find('#') != std::string::npos ? 3
+       : value.find('$') != std::string::npos ? 4 : value.find('~') != std::string::npos ? 0
+       : value.find('*') != std::string::npos ? -1 : value.find('>') != std::string::npos ? -2 : 1;
+}
+// AlphaFold 3's bond orders (folding_input.py, lowercased as it reads them) and what each is to this reader
+inline const std::map<std::string, int>& bondOrders() {
+  static const std::map<std::string, int> m = {{"sing", 1}, {"doub", 2}, {"trip", 3}, {"quad", 4}, {"?", 0}, {".", 0},
+                                               {"arom", -1}, {"delo", -1}, {"pi", -1}, {"poly", -1}};
+  return m;
 }
 
 struct CommonModification { const char* code; char parent; };
@@ -191,7 +214,6 @@ inline std::optional<std::string> modificationProblem(const Modification& m, con
   if (code.empty()) return "Choose a modification";
   if (!ccdShaped(code) && std::find(userCodes.begin(), userCodes.end(), code) == userCodes.end())
     return "A CCD code is 1-5 letters or digits, like SEP or PTR, or a defined userCCD component";
-  if (code == "MSE") return "MSE is not supported yet: AF3 treats it as methionine rather than as a modified residue";
   if (!jsIsInteger(m.position) || m.position < 1) return "A position is a whole number, counting from 1";
   if (m.position > (double)sequence.size())
     return "Position " + jsNumber(m.position) + " is past the end of a " + std::to_string(sequence.size()) + "-residue sequence";
@@ -274,7 +296,14 @@ inline std::optional<std::string> entityProblem(const Entity& e) {
   if (value.find(':') != std::string::npos) return "One sequence per entity - use Add entity for another chain";
   std::string cleaned = cleanSequence(value);
   bool nucleic = e.type == "dna" || e.type == "rna";
-  auto fault = nucleic ? nucleicProblem(cleaned, e.type) : sequenceProblem(cleaned);
+  // a modified position's letter is not read: its modification's CCD code is the residue (AlphaFold 3's rule). AF3's own
+  // from_mmcif writes the component's one-letter code there - I for 2'-deoxyinosine (DI) - so only the letters of
+  // unmodified positions must be bases or amino acids (FoldBench 8t9u, 8ski)
+  std::string letters = cleaned;
+  for (auto& m : e.modifications)
+    if (jsIsInteger(m.position) && m.position >= 1 && m.position <= (double)letters.size())
+      letters[(size_t)m.position - 1] = nucleic ? 'N' : 'X';
+  auto fault = nucleic ? nucleicProblem(letters, e.type) : sequenceProblem(letters);
   if (fault) return fault;
   std::set<double> seen;
   for (auto& m : e.modifications) {
@@ -333,13 +362,46 @@ struct ChainModification { int chain; double position; std::string code; };
 struct Expanded {
   std::vector<std::string> chains, chainKinds;
   std::vector<LigandRef> ligands;
+  // every chain's id as the job names it, in asym order (the polymers, then the ligands: jobFromJson sorts them so),
+  // "" for a chain the job gives no id (a --sequence input, a count of copies) - chainIdsByAsym fills those
+  std::vector<std::string> polymerIds, ligandIds;
   std::vector<ChainModification> modifications;
   std::vector<std::pair<int, EntityTemplate>> templates;
   std::vector<DeclaredBond> bonds;
+  // a coordination bond (metalc) is kept apart: colabfold-jax leaves it out of every gather but rf3's (entities.js)
+  std::vector<DeclaredBond> coordinationBonds;
   std::vector<Constraint> constraints;    // the pocket and contact rows, resolved (constraints.h)
   std::string sequence;
 };
 
+// The chains' ids in asym order: the job's own, and for a chain it names none the first of A, B, ..., Z, AA, ... no
+// other chain holds - what AlphaFold 3 writes, so an output's chains are the input's (FoldBench pairs them by id)
+inline std::vector<std::string> chainIdsByAsym(const Expanded& x) {
+  std::vector<std::string> ids = x.polymerIds;
+  ids.insert(ids.end(), x.ligandIds.begin(), x.ligandIds.end());
+  size_t next = 0;
+  auto label = [](size_t a) { std::string s; for (long at = (long)a; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26)); return s; };
+  for (auto& id : ids)
+    if (id.empty()) {
+      std::string l;
+      do { l = label(next++); } while (std::find(ids.begin(), ids.end(), l) != ids.end());
+      id = l;
+    }
+  return ids;
+}
+// ...and a chain the command line appends to a job (--ligands, --smiles) the same way, after the job's own: labelled by
+// its position it could take a job chain's id, and was written into that chain. No ids (no job): every chain is
+// labelled by its position, which then collides with nothing
+inline void appendChainIds(std::vector<std::string>& ids, size_t count) {
+  if (ids.empty()) return;
+  size_t next = 0;
+  auto label = [](size_t a) { std::string s; for (long at = (long)a; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26)); return s; };
+  for (size_t k = 0; k < count; ++k) {
+    std::string l;
+    do { l = label(next++); } while (std::find(ids.begin(), ids.end(), l) != ids.end());
+    ids.push_back(l);
+  }
+}
 inline Expanded expandEntities(const std::vector<Entity>& entities) {
   if (auto p = entitiesProblem(entities)) throw Refusal(*p);
   Expanded x;
@@ -347,11 +409,22 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
   for (auto& e : entities) {
     if (e.type == "bond" || e.type == "crosslink" || e.type == "pocket" || e.type == "contact") continue;
     for (int copy = 0; copy < (int)e.copies; ++copy) {
+      const std::string id = copy < (int)e.ids.size() ? e.ids[copy] : std::string();
+      if (e.type == "protein" || e.type == "dna" || e.type == "rna") x.polymerIds.push_back(id);
+      else x.ligandIds.push_back(id);
       if (e.type == "protein" || e.type == "dna" || e.type == "rna") {
         for (auto& m : e.modifications) x.modifications.push_back({(int)x.chains.size(), m.position, upper(trimWs(m.code))});
         x.chainKinds.push_back(e.type);
         if (e.templ && e.type == "protein") x.templates.push_back({(int)x.chains.size(), *e.templ});
-        x.chains.push_back(cleanSequence(e.value));
+        std::string seq = cleanSequence(e.value);
+        // a modified nucleotide whose one-letter code is not a base (DI's I) is the unknown nucleotide as AlphaFold 3
+        // types it (fix_non_standard_polymer_res: DN / N), its modification's CCD code still its atoms
+        if (e.type != "protein")
+          for (auto& m : e.modifications) {
+            const size_t at = (size_t)m.position - 1;
+            if (at < seq.size() && std::string(e.type == "dna" ? "ACGTN" : "ACGUN").find(seq[at]) == std::string::npos) seq[at] = 'N';
+          }
+        x.chains.push_back(seq);
       } else if (e.type == "smiles") {
         std::string text = trimWs(e.value);
         std::string code;
@@ -382,7 +455,8 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
       return total - 1;
     };
     auto end = [&](const BondRowEnd& side) { return BondEnd{asymOf(side.chain), side.residue, side.hasAtom, side.atom}; };
-    x.bonds.push_back({end(parsed->first), end(parsed->second)});
+    const int order = bondRowOrder(e.value);
+    (order == -2 ? x.coordinationBonds : x.bonds).push_back({end(parsed->first), end(parsed->second), order});
   }
   auto letterAsym = [](const std::string& letters) {
     int total = 0;
@@ -427,6 +501,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     }
     LigandRef r; r.kind = LigandRef::Code; r.code = xl->code;
     x.ligands.push_back(r);
+    x.ligandIds.push_back("");
     x.bonds.push_back({ends[0], BondEnd{ligandAsym, 1, true, xl->attach1}});
     x.bonds.push_back({ends[1], BondEnd{ligandAsym, 1, true, xl->attach2}});
   }
@@ -476,6 +551,20 @@ inline std::string ptmCode(const Json* type, const std::string& where,
 // before the page's reader sees the job - up to four a chain, chain i's k-th in slot k - and builds them itself
 struct JobTemplate { std::string text; int chain = 0; std::string label; bool hasMapping = false, coordinateTarget = false; std::vector<std::pair<int, int>> mapping; };
 
+// A structural prepare-input job (`_bondsAreTopology`) lists every bond of the structure, the polymer backbone's
+// own links among them - which a sequence input leaves implicit. One rule for every featuriser that projects
+// declared bonds into features (esmfold2_export.h, bioemu2_features.h), so a CIF folds as the sequence does: a
+// single covalent link from residue i to i+1 of one chain, both standard and unmodified, between C and N of a
+// protein or O3' and P of RNA/DNA. Positions are sequence positions; either order of the two ends.
+inline bool implicitBackboneLink(const std::string& kind, char letterA, char letterB, bool modifiedA, bool modifiedB,
+                                 int residueA, const std::string& atomA, int residueB, const std::string& atomB) {
+  if (residueB < residueA) return implicitBackboneLink(kind, letterB, letterA, modifiedB, modifiedA, residueB, atomB, residueA, atomA);
+  if (residueB != residueA + 1 || modifiedA || modifiedB) return false;
+  const std::string letters = kind == "protein" ? "ACDEFGHIKLMNPQRSTVWY" : kind == "rna" ? "ACGU" : kind == "dna" ? "ACGT" : "";
+  if (letters.empty() || letters.find(letterA) == std::string::npos || letters.find(letterB) == std::string::npos) return false;
+  return kind == "protein" ? atomA == "C" && atomB == "N" : atomA == "O3'" && atomB == "P";
+}
+
 // Typed bonds must not silently become ordinary covalent edges in any native
 // entrypoint. Orders are publication metadata; model features retain their
 // existing per-family bond encoding.
@@ -489,11 +578,13 @@ inline void validateTypedBonds(const Json& job) {
     if (!values->isArray() || values->a.size() != count)
       refuse(std::string(key) + " must match bondedAtomPairs");
     for (const auto& value : values->a) {
+      if (!value.isString()) refuse(std::string(key) + ": a value that is not a string");
+      std::string folded = value.s;
+      for (auto& c : folded) c = (char)std::tolower((unsigned char)c);
       if (std::string(key) == "bondedAtomTypes") {
-        if (!value.isString() || value.s != "covale")
-          refuse("Native folding does not yet encode coordination bonds; expected covale");
-      } else if (!value.isString() || !std::set<std::string>{"?", "sing", "doub", "trip", "arom"}.count(value.s))
-        refuse("Unsupported bondedAtomOrders value");
+        if (value.s != "covale" && value.s != "metalc") refuse("bondedAtomTypes: \"" + value.s + "\" is not covale or metalc");
+      } else if (!bondOrders().count(folded))
+        refuse("bondedAtomOrders: \"" + value.s + "\" is not one of sing, doub, trip, quad, arom, delo, pi, poly, ? or .");
     }
   }
 }
@@ -513,6 +604,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       if ((kind != "protein" && kind != "rna" && kind != "dna") || !body.isObject()) continue;
       const Json* id = body.get("id");
       int copies = id != nullptr && id->isArray() ? (int)id->a.size() : 1;
+      if (kind != "protein") { polymerCopy += copies; continue; }
       const Json* list = body.get("templates");
       for (int c = 0; c < copies; ++c) {
         if (list != nullptr && list->isArray())
@@ -536,8 +628,13 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
               jt.coordinateTarget = target->b;
             }
             if (q) {
+              for (const Json* idxList : {q, ti})
+                for (const Json& v : idxList->a)
+                  if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0 || v.n > (double)INT32_MAX)
+                    throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
+                                             + ": queryIndices and templateIndices hold whole numbers from 0");
               jt.hasMapping = true;
-              for (size_t i = 0; i < q->a.size(); ++i) jt.mapping.push_back({(int)jsToNumber(&q->a[i]), (int)jsToNumber(&ti->a[i])});
+              for (size_t i = 0; i < q->a.size(); ++i) jt.mapping.push_back({(int)q->a[i].n, (int)ti->a[i].n});
             }
             if (lifted->size() <= k) lifted->resize(k + 1);
             (*lifted)[k].push_back(std::move(jt));
@@ -786,12 +883,19 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     if (e.ids.empty()) polymerChains += (int)e.copies;
   }
   int ligandAt = polymerChains;
+  std::vector<std::pair<std::string, int>> residuesOfId;   // (a ligand chain's components: one for a SMILES, one a code)
   for (auto& e : out.entities) {
     if (e.type != "ligand" && e.type != "smiles") continue;
+    const int residues = e.type == "smiles" ? 1 : 1 + (int)std::count(e.value.begin(), e.value.end(), ',');
+    for (auto& id : e.ids) {
+      bool set = false;
+      for (auto& [k, v] : residuesOfId) if (k == id) { v = residues; set = true; }
+      if (!set) residuesOfId.push_back({id, residues});
+    }
     for (auto& id : e.ids) setAsym(id, ligandAt++);
     if (e.ids.empty()) ligandAt += (int)e.copies;
   }
-  struct Pair { int fromAsym, fromResidue; std::string fromAtom; int toAsym, toResidue; std::string toAtom; };
+  struct Pair { int fromAsym, fromResidue; std::string fromAtom; int toAsym, toResidue; std::string toAtom; int order = 1, metalcOrder = 1; };
   std::vector<Pair> bonds;
   if (const Json* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs) && pairs->isArray()) {
     for (size_t index = 0; index < pairs->a.size(); ++index) {
@@ -810,11 +914,28 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
         }
         const Json& r = side.a[1];
         if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1) refuse(where + " " + which + ": residue " + jsString(&r) + " is not a position");
+        // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond"; read as
+        // its only component, ["B", 2, "C"] on an ACT bonded the ACT - web/job-json.js)
+        for (auto& [k, residues] : residuesOfId)
+          if (k == chain && r.n > residues)
+            refuse(where + " " + which + ": Invalid residue ID(s) in bond - ligand " + chain + " has " + std::to_string(residues)
+                   + " residue" + (residues == 1 ? "" : "s") + ", not " + jsString(&r));
         asym = found; residue = (int)r.n; atom = jsString(&side.a[2]);
       };
       Pair p;
       end(pair.a[0], "from", p.fromAsym, p.fromResidue, p.fromAtom);
       end(pair.a[1], "to", p.toAsym, p.toResidue, p.toAtom);
+      // (its order, bondedAtomOrders: sing 1, doub 2, trip 3, quad 4, "?" or "." 0 - inferred - and arom, delo, pi or
+      // poly -1, which only RoseTTAFold3's link chemistry reads, as colabfold-jax's _declared_bond_charge does; and a
+      // metalc bond, whatever its order, -2 - a coordination bond, Expanded::coordinationBonds)
+      if (const Json* orders = job.get("bondedAtomOrders"); !Json::absent(orders) && index < orders->a.size())
+      {
+        std::string folded = orders->a[index].s;
+        for (auto& c : folded) c = (char)std::tolower((unsigned char)c);
+        p.order = bondOrders().at(folded);
+      }
+      if (const Json* types = job.get("bondedAtomTypes"); !Json::absent(types) && index < types->a.size() && types->a[index].s == "metalc")
+        { p.metalcOrder = p.order; p.order = -2; }
       bonds.push_back(p);
     }
   }
@@ -823,7 +944,15 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
   // every bond a bond row: the featuriser applies the family's rule for a polymer-polymer one (web/job-json.js)
   std::vector<Pair> reaching = bonds;
   size_t polymerPolymer = 0;
-  for (auto& b : bonds) if (!ligandAsyms.count(b.fromAsym) && !ligandAsyms.count(b.toAsym)) ++polymerPolymer;
+  size_t coordination = 0;
+  for (auto& b : bonds) {
+    if (b.order == -2) { ++coordination; continue; }
+    if (!ligandAsyms.count(b.fromAsym) && !ligandAsyms.count(b.toAsym)) ++polymerPolymer;
+  }
+  if (coordination > 0)
+    out.notes.push_back(std::to_string(coordination) + " of " + std::to_string(bonds.size())
+                        + " bonded pairs are coordination bonds (metalc): left out of every model's features but RoseTTAFold3's,"
+                        " which refuses them (as colabfold-jax)");
   if (polymerPolymer > 0)
     out.notes.push_back(std::to_string(polymerPolymer) + " of " + std::to_string(bonds.size())
                         + " bonded pairs join two polymer residues: their token-bond features follow the selected model's policy");
@@ -872,7 +1001,13 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     };
     Entity c;
     c.type = "bond";
-    c.value = side(b.fromAsym, b.fromResidue, b.fromAtom) + " - " + side(b.toAsym, b.toResidue, b.toAtom);
+    auto mark = [](int order) {
+      return order == 2 ? "=" : order == 3 ? "#" : order == 4 ? "$" : order == 0 ? "~" : order == -1 ? "*" : "";
+    };
+    // (a coordination bond `>` then its own order unless single: web/entities.js bondSeparator)
+    c.value = side(b.fromAsym, b.fromResidue, b.fromAtom)
+              + " " + (b.order == -2 ? std::string(">") + mark(b.metalcOrder) : *mark(b.order) ? mark(b.order) : "-") + " "
+              + side(b.toAsym, b.toResidue, b.toAtom);
     out.entities.push_back(c);
   }
   // the constraints as rows with the page's letters (web/job-json.js; af3-any-model folding_input.py _parse_constraint)

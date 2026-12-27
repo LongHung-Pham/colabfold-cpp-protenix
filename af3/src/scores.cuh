@@ -27,7 +27,7 @@
 
 inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
   std::vector<ScoreAtom> out;
-  std::ifstream tf(dataDir + "/template.pdb");
+  std::ifstream tf(heldPath(dataDir + "/template.pdb"));
   if (tf) {
     // 🔴 THE CHAIN FROM THE BATCH, NOT THE PDB's ONE CHARACTER: past 62 chains (26 before) the PDB
     // wraps, and two chains sharing a letter were scored - and written to the mmCIF - as one
@@ -41,7 +41,7 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
     }
     // ...and each ligand's and modified residue's whole code from the featuriser's components.txt (A1J91, which the
     // PDB's three columns keep as A1J); absent from an older featuriser's directory, the three columns stand
-    std::ifstream cf(dataDir + "/components.txt");
+    std::ifstream cf(heldPath(dataDir + "/components.txt"));
     std::map<int, std::string> codeOf;
     for (int from, count; cf >> from >> count;) { std::string code; cf >> code; for (int k = 0; k < count; ++k) codeOf[from + k] = code; }
     for (auto& a : out) {
@@ -55,7 +55,9 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
   int n = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
-  const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
+  // (the chains as written: rf3's batch.asymId numbers its units by their ids as text, so asym N is not the Nth
+  // chain of the job when its ids are out of order - batch.outputAsymId is)
+  const int* chain = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
   for (int t = 0; t < n; ++t) for (int k = 0; k < dense; ++k) {
     size_t i = (size_t)t * dense + k;
     if (!mask[i]) continue;
@@ -255,7 +257,10 @@ inline const FoldAtoms& foldAtoms() {
 // ranking_score = 0.8 iptm + 0.2 ptm + 0.5 * disorder(= 0) - 100 has_clash, calculate_iptm 0 for one chain, the same
 // af3_clash; with AF3's +0.5 x disorder its near-tied samples were ranked by disorder alone)
 inline bool protenixScores() { return M.flag("trunk.dialect.protenixScores") || M.flag("trunk.dialect.structuralTokens"); }
-inline double familyIptm(double iptm) { return protenixScores() && std::isnan(iptm) ? 0.0 : iptm; }
+// helixfold3's (helixfold/model/utils.py, colabfold-jax model.py): ipTM 0 without an interface, the chain-pair clash
+// test below, and its ranking_confidence 0.8 ipTM + 0.2 pTM - has_clash (no disorder term, a clash costs 1)
+inline bool hf3Scores() { return M.flag("confidence.hf3"); }
+inline double familyIptm(double iptm) { return (protenixScores() || hf3Scores()) && std::isnan(iptm) ? 0.0 : iptm; }
 // Protenix's clash test (af3-any-model has_clash_helixfold3, HelixFold3's get_has_clash): over polymer atoms only, a
 // pair of chains clashes when more than 100 atom PAIRS sit closer than 1.1 A, or more than half the smaller chain's
 // atom count; one polymer chain never clashes
@@ -283,11 +288,12 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
 struct StructureScores { bool clash; double disordered; };
 inline StructureScores structureScores(const std::vector<float>& x) {
   const FoldAtoms& fa = foldAtoms();
-  return { protenixScores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClash(fa.atoms, fa.chains, x.data()),
+  return { protenixScores() || hf3Scores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClash(fa.atoms, fa.chains, x.data()),
            fractionDisordered(fa.atoms, fa.chains, x.data()) };
 }
 inline double rankingScore(double ptm, double iptm, const StructureScores& s) {
   if (protenixScores()) return 0.8 * familyIptm(iptm) + 0.2 * ptm - 100.0 * (s.clash ? 1 : 0);
+  if (hf3Scores()) return 0.8 * familyIptm(iptm) + 0.2 * ptm - 1.0 * (s.clash ? 1 : 0);
   double base = std::isnan(iptm) ? ptm : 0.8 * iptm + 0.2 * ptm;
   return base + 0.5 * s.disordered - 100.0 * (s.clash ? 1 : 0);
 }
@@ -327,7 +333,7 @@ inline std::vector<float> writtenCoordinates(const std::vector<float>& x) {
   std::vector<std::pair<size_t, size_t>> links;
   const float *refPos = nullptr, *refMask = nullptr;
   if (opendde) {
-    links = pdbLinks(DATA_DIR + "/template.pdb");     // (declared bonds; a C terminus has no peptide bond onward)
+    links = pdbLinks(heldPath(DATA_DIR + "/template.pdb"));     // (declared bonds; a C terminus has no peptide bond onward)
     if (M.has("batch.refPos")) refPos = M.f("batch.refPos");
     if (M.has("batch.refMask")) refMask = M.f("batch.refMask");
     if (!refPos) return y;
@@ -393,7 +399,13 @@ inline int scorePdbMain(const std::string& path) {
   std::ifstream in(path);
   if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); return 1; }
   std::vector<float> x;
-  std::vector<ScoreAtom> atoms = pdbAtoms(in, &x);
+  std::vector<ScoreAtom> atoms;
+  try {
+    atoms = pdbAtoms(in, &x, true);
+  } catch (const std::runtime_error& e) {
+    fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
+    return 1;
+  }
   std::vector<ScoreChain> chains = scoreChains(atoms);
   printf("%s: fraction_disordered %.6f  has_clash %d\n", path.c_str(), fractionDisordered(atoms, chains, x.data()),
          (int)hasClash(atoms, chains, x.data()));
@@ -407,5 +419,5 @@ inline std::vector<size_t> writeStructure(const std::string& path, const std::ve
     exit(1);
   }
   const std::vector<float> written = writtenCoordinates(x);
-  return cifPath(path) ? writeCif(path, written, bfactors, foldAtoms().atoms, pdbLinks(DATA_DIR + "/template.pdb")) : writePdb(path, written, bfactors);
+  return cifPath(path) ? writeCif(path, written, bfactors, foldAtoms().atoms, pdbLinks(heldPath(DATA_DIR + "/template.pdb"))) : writePdb(path, written, bfactors);
 }

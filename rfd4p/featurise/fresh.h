@@ -14,6 +14,7 @@
 #include "bcif.h"
 #include "../../featurise/ccd.h"
 #include <charconv>
+#include <climits>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -262,8 +263,18 @@ inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::B
       }
     }
   }
-  std::map<std::array<long, 3>, vector<size_t>> grid;
-  auto cellOf = [](const double* c) { return std::array<long, 3>{(long)std::floor(c[0] / 5), (long)std::floor(c[1] / 5), (long)std::floor(c[2] / 5)}; };
+  std::map<std::array<int64_t, 3>, vector<size_t>> grid;
+  auto cellOf = [](const double* c) {
+    std::array<int64_t, 3> out{};
+    for (int k = 0; k < 3; ++k) {
+      const double q = std::floor(c[k] / 5.0);
+      // Keep +/-1 neighbour lookups inside signed int64 range.
+      if (!std::isfinite(q) || q < (double)(INT64_MIN / 2) || q > (double)(INT64_MAX / 2))
+        refuse("Coordinates out of range for altloc clash grid");
+      out[k] = (int64_t)q;
+    }
+    return out;
+  };
   for (size_t k = 0; k < valid.size(); ++k) grid[cellOf(rows[valid[k].i].xyz)].push_back(k);
   struct Clash { size_t gi; string li; size_t gj; string lj; };
   vector<Clash> clashList;
@@ -272,7 +283,7 @@ inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::B
   for (size_t k = 0; k < valid.size(); ++k) {
     const double* c = rows[valid[k].i].xyz;
     const auto base = cellOf(c);
-    for (long dx = -1; dx <= 1; ++dx) for (long dy = -1; dy <= 1; ++dy) for (long dz = -1; dz <= 1; ++dz) {
+    for (int64_t dx = -1; dx <= 1; ++dx) for (int64_t dy = -1; dy <= 1; ++dy) for (int64_t dz = -1; dz <= 1; ++dz) {
       auto it = grid.find({base[0] + dx, base[1] + dy, base[2] + dz});
       if (it == grid.end()) continue;
       for (size_t m : it->second) {
@@ -388,6 +399,7 @@ inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::B
 /** `prepareFreshBlock`: the block with its `_atom_site` rewritten as upstream prepares a raw structure. */
 inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::Block>& ccdBlocks) {
   if (!block.count("atom_site")) refuse("CIF block does not contain _atom_site category");
+  cif::requireCoordinates(block);
   validateLabelSeqIds(block);
   Lookup lookup;
   for (const cif::Block& b : ccdBlocks) lookup.add(b);
@@ -626,6 +638,10 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
  */
 inline vector<cif::Block> ccdBlocksForRawStructure(const string& text, const string& ccdFile) {
   const cif::Block b = bcif::parseStructure(text);
+  // Check structures before fetching components. A bare list of component IDs is also
+  // accepted here for dictionary lookup and has no atom rows to prepare.
+  if (col(b, "atom_site", "label_atom_id") || col(b, "atom_site", "auth_atom_id"))
+    cif::requireCoordinates(b);
   const vector<string>* names = col(b, "atom_site", "label_comp_id");
   if (!names) names = col(b, "atom_site", "auth_comp_id");
   std::set<string> ids;

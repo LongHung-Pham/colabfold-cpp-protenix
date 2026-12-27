@@ -4,13 +4,28 @@ The host C++ shared by the native ports, colabfold-cuda (NVIDIA) and colabfold-m
 as a git submodule at `cpp/`, pinned to a commit of this repository.
 
 - `featurise/` - the featurisers: a job JSON in, each port's input out, for AlphaFold 3 and the models built on it
-  (Boltz-2, Chai-1, IntelliFold-2, Mol-1, OpenBind-0, OpenDDE, Protenix-2, RoseTTAFold3), AlphaFold 2, ESMFold2 and
+  (Boltz-2, Chai-1, IntelliFold-2, Mol-1, OpenBind-0, OpenDDE, OpenFold3, Protenix-2, Protenix-v1, RoseTTAFold3), AlphaFold 2, ESMFold2 and
   BioEmu2, plus the weight fetcher and the MMseqs2 search client. Each featuriser is held to its model's own genuine
   featuriser, and byte for byte to LocalFold's JavaScript twin (`js/shared/` in sokrypton/localfold,
   from its colabfold-js submodule).
 - `featurise/chem.h`, `canon_rank.h` - SMILES parsing, distance-geometry conformers and RDKit's canonical atom ranking,
   written without RDKit and gated against it.
+- `relax/` - AlphaFold 2's amber relax, the procedure host-side; each port supplies the device half (`relax/README.md`).
 - `rfd4p/` - RFdiffusion-style design inputs; `af3/`, `bioemu2/` - host sources shared by the ports' builds.
+
+The featuriser's tables are this repository's, and data flows downstream only (af3-any-model, then the native ports,
+then the web):
+- `featurise/tables.inc` (conformers, the MSA alphabet, modified parents) and `featurise/dialects.inc` (every family's
+  conventions, one column a family; `variants.h` overrides a few cells for a variant) are edited here.
+  `python featurise/check_dialects.py <af3-any-model checkout>` holds every row named after a `model_config.py`
+  tuple to that tuple, importing it (af3-any-model's own Python environment).
+- `featurise/crosslinkers.inc` is generated from af3-any-model: `python -m alphafold3.common.crosslinks --export
+  crosslinkers.json` there, then `python3 featurise/gen_crosslinkers.py crosslinkers.json <commit>` (`--check` to
+  compare).
+- `featurise/fetch.h` downloads every af3-any-model file from ONE revision (`AF3_ANY_MODEL_REVISION`), each file keeping
+  the commit its bytes date from as its cache identity, so a re-pin downloads only what changed.
+  `python3 featurise/check_blob_pins.py <featurise binary>` holds the table to Hugging Face (run it after moving either).
+- `featurise dump-tables` prints every table as JSON, which is how a downstream copy (colabfold-js's) is held to these.
 
 Build it through a port: `bash build.sh featurise` in colabfold-cuda or colabfold-metal (g++ -std=c++17 -O2
 -ffp-contract=off, no other dependency).
@@ -66,15 +81,21 @@ native reader; unmodified DeepMind AlphaFold 3 rejects these keys. Ordinary
 untyped JSON does not gain them during preparation. JSON-mode CIFs carry
 a complete JSON request in `_folding_input` (version 1); structural controls
 supply MSAs, templates and supported constraints through that same category.
-Coordinate annotations become sparse protein templates. AF2 permits one
-combined template per chain; ESMFold2 and BioEmu2 refuse coordinate templates.
+Coordinate annotations become sparse protein templates. AF2 accepts up to four
+templates per protein chain, including any template generated from coordinate
+annotations. A fifth template is rejected. ESMFold2 and BioEmu2 refuse
+coordinate templates.
 
 Null search requests and template-hit search files require a separate search
-pipeline and are refused here. All native entrypoints reject typed coordination
+pipeline and are refused here. Structural inputs also refuse residue insertion
+codes and components with declared metal coordination (for example HEM, HEC,
+SF4, FES, CLA and B12); ordinary JSON retains its existing CCD behavior.
+All native entrypoints reject typed coordination
 rather than reinterpreting it as covalent. Bond orders remain publication
 metadata under each model's existing feature policy. Custom CCD stereo must
 agree with complete, representable reference geometry. Publication retains
-emitted atoms/coordinates/edges and validates their identities before writing.
+emitted atoms and coordinates, omits implicit backbone links, classifies
+disulfides, and validates atom and bond identities before writing.
 
 `--prepared=/path/to/prepared_input.cif` selects the published structural
 reference path. File-backed controls are resolved before publication. For BioEmu2,
@@ -88,14 +109,40 @@ CPU boundary regressions (no weights or GPU):
 
 ```sh
 LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/folding_input_test.py
+c++ -std=c++17 -O2 -ffp-contract=off featurise/folding_output_test.cpp -o /tmp/folding_output_test -lz
+/tmp/folding_output_test
 c++ -std=c++17 -O2 -ffp-contract=off featurise/bioemu2_physicality_test.cpp -o /tmp/bioemu2_physicality_test
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/bioemu2_crop_test.cpp -ldl -o /tmp/bioemu2_crop_test && /tmp/bioemu2_crop_test
+c++ -std=c++17 -O2 featurise/run_flags_test.cpp -o /tmp/run_flags_test && /tmp/run_flags_test
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/mse_bond_endpoints_test.cpp -o /tmp/mse_bond_endpoints_test && /tmp/mse_bond_endpoints_test
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/featurise_input_regressions_test.cpp -ldl -o /tmp/featurise_input_regressions_test && /tmp/featurise_input_regressions_test
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/lone_pair_stereo_test.cpp -ldl -o /tmp/lone_pair_stereo_test && (cd featurise && /tmp/lone_pair_stereo_test)
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/cip_stereo_test.cpp -ldl -o /tmp/cip_stereo_test && (cd featurise && /tmp/cip_stereo_test)
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/mmcif_water_test.cpp -ldl -o /tmp/mmcif_water_test && /tmp/mmcif_water_test
 node --js-float16array featurise/bioemu2_physicality_test.mjs /path/to/localfold/js /tmp/bioemu2_physicality_test
+```
+
+Boltz-2's affinity binder SMILES standardisation (`featurise/smiles_standardise.h`), held string for string to
+genuine Boltz-2's `standardize()` over 11,560 SMILES (`featurise/smiles_standardise_corpus.py` regenerates the corpus
+with Boltz installed; about four minutes):
+
+```sh
+c++ -std=c++17 -O2 -ffp-contract=off featurise/smiles_standardise_test.cpp -o /tmp/smiles_standardise_test -lz
+/tmp/smiles_standardise_test featurise/fixtures/boltz2_standardise.tsv.gz
 ```
 
 The Node command is a differential test against LocalFold's unchanged reference.
 Node 22 needs `--js-float16array`; Node 26 and newer need no such flag. The native
 production path does not require Node.
 
+Boltz-2's `--affinity=<chain>` selects a ligand by its output chain id. The id must match exactly and name a single
+ligand. Chains appended with `--ligands` or `--smiles` use their position in the full chain list (A, B, ..., AA).
+This offline test checks binder selection in both passes.
+
+```sh
+c++ -std=c++17 -O2 -pthread featurise/boltz_affinity_chain_test.cpp -o boltz_affinity_chain_test
+./boltz_affinity_chain_test
+```
 
 ## Working on it from a port
 

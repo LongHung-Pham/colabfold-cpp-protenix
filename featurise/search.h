@@ -9,7 +9,9 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <regex>
 #include <set>
@@ -131,17 +133,29 @@ inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::
     std::string name = field(offset, 100), prefix = field(offset + 345, 155);
     std::string path = prefix.empty() ? name : prefix + "/" + name;
     std::string size8 = trimWs(field(offset + 124, 12));
-    double size = size8.empty() ? 0 : (double)std::strtoull(size8.c_str(), nullptr, 8);
-    size_t dataStart = offset + 512, dataEnd = dataStart + (size_t)size;
-    if (path.empty() || dataEnd > bytes.size()) throw std::runtime_error("MMseqs2 result contains a truncated tar entry");
+    uint64_t size = 0;
+    for (char c : size8) {
+      if (c < '0' || c > '7') throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
+      if (size > (UINT64_MAX - (uint64_t)(c - '0')) / 8)
+        throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
+      size = size * 8 + (uint64_t)(c - '0');
+    }
+    const size_t dataStart = offset + 512;
+    if (path.empty() || size > bytes.size() - dataStart)
+      throw std::runtime_error("MMseqs2 result contains a truncated tar entry");
+    const size_t entrySize = (size_t)size;
+    const size_t dataEnd = dataStart + entrySize;
     unsigned char type = (unsigned char)bytes[offset + 156];
     if (type == 0 || type == '0') {
       std::string clean = path.compare(0, 2, "./") == 0 ? path.substr(2) : path;
       bool replaced = false;
-      for (auto& f : files) if (f.first == clean) { f.second = bytes.substr(dataStart, dataEnd - dataStart); replaced = true; }
-      if (!replaced) files.push_back({clean, bytes.substr(dataStart, dataEnd - dataStart)});
+      for (auto& f : files) if (f.first == clean) { f.second = bytes.substr(dataStart, entrySize); replaced = true; }
+      if (!replaced) files.push_back({clean, bytes.substr(dataStart, entrySize)});
     }
-    offset = dataStart + (size_t)std::ceil(size / 512) * 512;
+    const size_t rem = entrySize % 512;
+    const size_t pad = rem ? 512 - rem : 0;
+    if (pad > bytes.size() - dataEnd) break;
+    offset = dataEnd + pad;
   }
   return files;
 }
@@ -186,7 +200,7 @@ inline Hits extractTemplateHits(const std::vector<std::pair<std::string, std::st
     if (!cur.empty()) parts.push_back(cur);
     if (parts.size() < 12) continue;
     double chainIndex = jsNumberOf(parts[0]) - 101;
-    if (!(std::isfinite(chainIndex) && std::floor(chainIndex) == chainIndex) || chainIndex < 0) continue;
+    if (!(std::isfinite(chainIndex) && std::floor(chainIndex) == chainIndex) || chainIndex < 0 || chainIndex > (double)INT_MAX) continue;
     std::string target = parts[1];
     size_t us = target.find('_');
     Hit h;
@@ -312,8 +326,10 @@ inline std::string mergeUnpairedChainA3ms(const std::vector<std::string>& texts)
     int left = 0, right = 0;
     for (size_t k = 0; k < al.size(); ++k) { if (k < c) left += al[k].length; else if (k > c) right += al[k].length; }
     // (each chain's own query row too, as ColabFold pads it - but one chain's IS the joined row, not written twice)
-    for (size_t row = al.size() > 1 ? 0 : 1; row < al[c].raw.size(); ++row)
+    for (size_t row = al.size() > 1 ? 0 : 1; row < al[c].raw.size(); ++row) {
+      if (right) trimTrailingInsertions(al[c].raw[row]);
       out += "\n>chain_" + std::to_string(c + 1) + "|" + al[c].descriptions[row] + "\n" + std::string(left, '-') + al[c].raw[row] + std::string(right, '-');
+    }
   }
   return out + "\n";
 }
@@ -331,14 +347,23 @@ inline std::string mergeChainA3ms(const std::vector<std::string>& texts) {
     else g->second.push_back((int)c);
   }
   for (auto& [q, chains] : groups) {
-    const A3m& a = al[chains[0]];
+    // Keep the dense entity block, padding copies shortened by their own deduplication or crop.
+    size_t depth = 0;
     std::string label;
-    for (size_t i = 0; i < chains.size(); ++i) label += (i ? "+" : "") + std::to_string(chains[i] + 1);
-    for (size_t row = 1; row < a.raw.size(); ++row) {
-      std::string parts;
-      for (size_t c = 0; c < al.size(); ++c)
-        parts += std::find(chains.begin(), chains.end(), (int)c) != chains.end() ? a.raw[row] : std::string(al[c].length, '-');
-      out += "\n>chain_" + label + "|" + a.descriptions[row] + "\n" + parts;
+    for (int c : chains) {
+      depth = std::max(depth, al[c].raw.size());
+      label += (label.empty() ? "" : "+") + std::to_string(c + 1);
+    }
+    for (size_t row = 1; row < depth; ++row) {
+      std::string parts, description;
+      for (size_t c = 0; c < al.size(); ++c) {
+        trimTrailingInsertions(parts);
+        if (al[c].sequences[0] == q && row < al[c].raw.size()) {
+          parts += al[c].raw[row];
+          if (description.empty()) description = al[c].descriptions[row];
+        } else parts.append(al[c].length, '-');
+      }
+      out += "\n>chain_" + label + "|" + description + "\n" + parts;
     }
   }
   return out + "\n";
@@ -387,30 +412,36 @@ inline std::string mergeFor(const std::string& model, const std::vector<std::str
 }
 
 struct Merged { std::string a3m; bool hasPaired = false; std::string paired, unpaired, unpairedProfile; };
-// mergeSearchedChains
-inline Merged mergeSearchedChains(const std::vector<std::string>& sequences, const std::vector<std::string>& chainA3ms,
-                                  const std::map<std::string, std::string>& pairedA3ms, const std::string& model) {
+template <class PairedAt>
+inline Merged mergeByChain(const std::vector<std::string>& chainA3ms, const std::string& model,
+                           bool hasPairing, PairedAt pairedAt) {
   Merged m;
-  bool hasPairing = !pairedA3ms.empty() && model != "monomer";
+  m.hasPaired = hasPairing && model != "monomer";
   const bool crop = model == "multimer";      // (the JavaScript's graphFamily(model) === "multimer")
-  auto pairedFor = [&](const std::string& s) {
-    return crop ? cropA3mRows(pairedA3ms.at(s), MULTIMER_MSA_CROP / 2) : pairedA3ms.at(s);
-  };
-  if (hasPairing) {
-    std::vector<std::string> list;
-    for (auto& s : sequences) list.push_back(pairedFor(s));
-    m.paired = mergeRowAlignedChainA3ms(list);
-    m.hasPaired = true;
-  }
   m.unpairedProfile = mergeFor(model, chainA3ms);
-  std::vector<std::string> dedup = chainA3ms;
-  if (hasPairing) for (size_t c = 0; c < sequences.size(); ++c) dedup[c] = deduplicateUnpairedAgainstPaired(chainA3ms[c], pairedA3ms.at(sequences[c]));
-  if (crop)
-    for (size_t c = 0; c < sequences.size(); ++c)
-      dedup[c] = cropA3mRows(dedup[c], 1 + std::max(0, MULTIMER_MSA_CROP - (hasPairing ? nonGappedRows(pairedFor(sequences[c])) : 1)));
+  std::vector<std::string> paired, dedup;
+  for (size_t c = 0; c < chainA3ms.size(); ++c) {
+    int used = 1;
+    if (m.hasPaired) {
+      // Deduplicate against all paired rows, but charge only retained non-gap rows to this copy's crop.
+      const auto& full = pairedAt(c);
+      dedup.push_back(deduplicateUnpairedAgainstPaired(chainA3ms[c], full));
+      paired.push_back(crop ? cropA3mRows(full, MULTIMER_MSA_CROP / 2) : full);
+      if (crop) used = nonGappedRows(paired.back());
+    } else dedup.push_back(chainA3ms[c]);
+    if (crop) dedup.back() = cropA3mRows(dedup.back(), 1 + std::max(0, MULTIMER_MSA_CROP - used));
+  }
+  if (m.hasPaired) m.paired = mergeRowAlignedChainA3ms(paired);
   m.unpaired = mergeFor(model, dedup);
   m.a3m = m.hasPaired ? concatenateA3mBlocks(m.paired, m.unpaired) : m.unpaired;
   return m;
+}
+
+// Automatic search shares the result of a single search across all copies of a sequence.
+inline Merged mergeSearchedChains(const std::vector<std::string>& sequences, const std::vector<std::string>& chainA3ms,
+                                  const std::map<std::string, std::string>& pairedA3ms, const std::string& model) {
+  return mergeByChain(chainA3ms, model, !pairedA3ms.empty(),
+                      [&](size_t c) -> const std::string& { return pairedA3ms.at(sequences[c]); });
 }
 
 struct ComplexSearched { Merged merged; Hits hits; std::vector<std::string> chainA3ms; };

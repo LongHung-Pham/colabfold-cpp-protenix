@@ -419,14 +419,17 @@ inline Prepared prepare(const Array& full, const Spec& spec, const std::string& 
   std::string seqs;
   std::map<std::string, std::vector<int>> userComponents;   // first occurrence of each non-standard residue
   std::vector<std::string> userOrder;
+  std::vector<int> af3ResId(d.n, 0);
   for (const std::string& chain : order) {
     const std::vector<int>& atoms = chainAtoms[chain];
     const auto spans = residueSpans(d, atoms);
-    for (const auto& [s, e] : spans) {
-      const std::string& r = d.resName[atoms[s]];
-      if (!isStandardPolymerResidue(r) && !userComponents.count(r)) {
-        userComponents[r] = std::vector<int>(atoms.begin() + s, atoms.begin() + e);
-        userOrder.push_back(r);
+    for (size_t r = 0; r < spans.size(); ++r) {
+      const auto& [s, e] = spans[r];
+      for (int k = s; k < e; ++k) af3ResId[atoms[k]] = (int)r + 1;
+      const std::string& res = d.resName[atoms[s]];
+      if (!isStandardPolymerResidue(res) && !userComponents.count(res)) {
+        userComponents[res] = std::vector<int>(atoms.begin() + s, atoms.begin() + e);
+        userOrder.push_back(res);
       }
     }
     const int first = atoms[0];
@@ -488,13 +491,13 @@ inline Prepared prepare(const Array& full, const Spec& spec, const std::string& 
   for (size_t k = 0; k < d.bonds.size(); ++k) {
     const int i = d.bonds[k].first, j = d.bonds[k].second;
     if (!isValid.count(i) || !isValid.count(j)) continue;
-    if (d.chainId[i] == d.chainId[j] && d.resId[i] == d.resId[j] && d.insCode[i] == d.insCode[j]) continue;
+    if (d.chainId[i] == d.chainId[j] && af3ResId[i] == af3ResId[j]) continue;
     const bool backbone = d.isPolymer[i] && d.isPolymer[j] && d.chainId[i] == d.chainId[j] &&
                           (std::set<std::string>{d.atomName[i], d.atomName[j]} == std::set<std::string>{"C", "N"} ||
                            std::set<std::string>{d.atomName[i], d.atomName[j]} == std::set<std::string>{"O3'", "P"});
     if (backbone) continue;
     auto end = [&](int x) {
-      return "[" + jsonString(d.chainId[x]) + ", " + std::to_string(d.resId[x]) + ", " + jsonString(d.atomName[x]) + "]";
+      return "[" + jsonString(d.chainId[x]) + ", " + std::to_string(af3ResId[x]) + ", " + jsonString(d.atomName[x]) + "]";
     };
     bonds += (bonds.empty() ? "" : ", ") + std::string("[") + end(i) + ", " + end(j) + "]";
   }
@@ -1413,7 +1416,7 @@ inline Scores refoldDesign(const Array& full, const std::vector<double>& fullCwi
       const bool multimer = spec->model.find("multimer") != std::string::npos;
       const std::string cmd = "'" + run.binary + "' --job='" + base + "_job.json' --model=" + spec->model + " --out='" + base +
                               "_model.pdb' --recycles=3 --tolerance=" + (multimer ? "0.5" : "0") +
-                              " --msa-mask=0 --template-pad=zero --seed=0 --fast --raw-confidences > '" + base + "_af2.log' 2>&1";
+                              " --msa-mask=0 --template-pad=zero --seed=0 --raw-confidences > '" + base + "_af2.log' 2>&1";
       if (std::system(cmd.c_str()) != 0) refuse("AF2 failed on " + stem(run, *spec) + " - see " + base + "_af2.log");
       r.confidences = extractConfidenceMetrics(af2Summary(base, p.foldOrder, p.foldLengths, spec->model), p.foldToIid,
                                                r.chainOfInterest);

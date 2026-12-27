@@ -26,60 +26,28 @@
 #include <vector>
 
 #include "standalone.h"
+#include "weights_dir.h"
 #include "json.h"
 #include "search.h"
 #include "templates.h"
 #include "inchi_order.h"
 #include "folding_output.h"
+#include "dump_tables.h"
 
 static int inputMain(int argc, char** argv, bool publish) {
   try {
     lf::Args args(std::vector<std::string>(argv + 1, argv + argc));
+    lf::standalone::applyProcessFlags(args);
     const auto source = args.option("input"), out = args.option("out");
     if (source.empty() || out.empty()) throw std::runtime_error("--input=<path> and --out=<path> are required");
     if (publish) {
-      lf::input::finalize(source, out, args.option("family", "alphafold3"), args.option("physicality", "high_quality"));
+      if (args.has("all"))
+        lf::input::finalizeAll(source, out, args.option("family", "alphafold3"), args.option("physicality", "high_quality"));
+      else
+        lf::input::finalize(source, out, args.option("family", "alphafold3"), args.option("physicality", "high_quality"));
     } else {
-      auto prepared = lf::input::prepare(source, args);
-      lf::input::fs::create_directories(out);
-      auto publicSource = prepared.source;
-      if (publicSource.empty()) publicSource["folding_input"] = {
-          {"version", {"1"}}, {"mode", {"json"}}, {"json", {lf::input::dump(prepared.job)}}};
-      lf::input::write(args.option("prepared",(lf::input::fs::path(out) / "prepared_input.cif").string()), lf::input::serialize(publicSource));
-      // AF2's existing exporter takes alignments as files. Keep this conversion
-      // native, alongside the common JSON/CIF validation.
-      lf::Json flags = lf::input::array();
-      if (!prepared.source.empty()) flags.a.push_back(lf::input::value("--annotated-topology"));
-      if (lf::input::af2(args.option("family"))) {
-        std::vector<std::string> unpaired, paired;
-        bool hasPaired = false;
-        for (auto& entry : lf::input::field(prepared.job, "sequences").a) {
-          if (entry.o[0].first != "protein") throw std::runtime_error("AlphaFold 2 folds protein chains only");
-          auto& body = entry.o[0].second;
-          const auto* ids = body.get("id");
-          const size_t copies = ids->isArray() ? ids->a.size() : 1;
-          for (size_t copy = 0; copy < copies; ++copy) {
-            const auto index = unpaired.size();
-            for (const char* key : {"unpairedMsa", "pairedMsa"}) {
-              const auto* msa = body.get(key);
-              const bool supplied = msa && msa->isString() && !msa->s.empty();
-              const auto text = supplied ? msa->s : ">query\n" + body.get("sequence")->s + "\n";
-              const auto path = lf::input::fs::absolute(lf::input::fs::path(out) / (std::to_string(index) + "_" + key + ".a3m"));
-              lf::input::write(path, text);
-              if (std::string(key) == "unpairedMsa") unpaired.push_back(path.string());
-              else { paired.push_back(path.string()); hasPaired |= supplied; }
-            }
-          }
-          lf::input::erase(body, "unpairedMsa"); lf::input::erase(body, "pairedMsa");
-        }
-        auto join = [](const std::vector<std::string>& v) { std::string s; for (const auto& p : v) { if (p.find(',') != std::string::npos) throw std::runtime_error("AF2 MSA paths cannot contain commas"); s += (s.empty() ? "" : ",") + p; } return s; };
-        flags.a.push_back(lf::input::value("--a3m=" + join(unpaired)));
-        if (hasPaired) flags.a.push_back(lf::input::value("--paired-a3m=" + join(paired)));
-      }
-      lf::input::write(lf::input::fs::path(out) / "featurise-flags.json", lf::input::dump(flags));
-      lf::input::write(lf::input::fs::path(out) / "job.json", lf::input::dump(prepared.job));
-      // Always overwrite the private reference, including for a later JSON job.
-      lf::input::write(lf::input::fs::path(out) / "annotation_source.cif", lf::input::serialize(prepared.source));
+      const auto preparedOut = args.option("prepared", (lf::input::fs::path(out) / "prepared_input.cif").string());
+      lf::input::prepareToDir(source, out, args, preparedOut);
     }
     return 0;
   } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
@@ -110,7 +78,7 @@ static int af2Main(int argc, char** argv) {
   lf::Args args(list);
   try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty()) {
-    fprintf(stderr, "usage: af2-featurise <out dir> (--bundle=<dir> | --weights=<dir>) (--job=<job.json> | --sequence=...)\n");
+    fprintf(stderr, "usage: af2-featurise <out dir> --weights=<dir> (--job=<job.json> | --sequence=...) [--seed=N] [--use-dropout]\n");
     return 1;
   }
   try {
@@ -511,6 +479,7 @@ int main(int argc, char** argv) {
        (!strcmp(argv[1], "prepare-input") || !strcmp(argv[1], "finalize-output")))) && argc > 1) {
     self = argv[1]; --argc; ++argv;
   }
+  lf::canonicalWeightsArgs(argc, argv);   // (--bundle=, --fold-bundle=, ...: --weights='s old names, weights_dir.h)
   if (self == "prepare-input") return inputMain(argc, argv, false);
   if (self == "finalize-output") return inputMain(argc, argv, true);
   if (self == "af3-featurise") return af3Main(argc, argv);
@@ -522,6 +491,7 @@ int main(int argc, char** argv) {
   if (self == "chem-probe") return argc > 2 && !strcmp(argv[1], "canon-rank") ? canonRankMain(argv[2]) : chemMain();
   if (self == "fetch-weights" || self == "cf-fetch") return fetchMain(argc, argv);   // (the wheel's name for it)
   if (self == "msa-search") return msaMain(argc, argv);
-  fprintf(stderr, "featurise: run as af3-featurise, af2-featurise, ef2-featurise, bioemu2-featurise, resolve-templates, fetch-weights or msa-search (not %s)\n", self.c_str());
+  if (self == "dump-tables") return lf::dump::dumpTablesMain();         // (`featurise dump-tables`: dump_tables.h)
+  fprintf(stderr, "featurise: run as af3-featurise, af2-featurise, ef2-featurise, bioemu2-featurise, resolve-templates, fetch-weights, msa-search or dump-tables (not %s)\n", self.c_str());
   return 2;
 }
